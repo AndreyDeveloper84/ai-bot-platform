@@ -78,6 +78,8 @@ export const WT_COPY = {
     cancel: "Отмена",
     dayOffTitle: "Выходной день",
     dayOffBody: "Мастер не будет отображаться в расписании на эту дату.",
+    /** Не из макета: снятие, сделанное до выходного, называется (DRF-2936, ревью). Слова — владельцу. */
+    offRemovals: "Вместе с этим будет снята недоступность:",
     past: "Прошедшую дату изменить нельзя.",
     closed: "В этот день салон закрыт",
     readOnly: "Изменить можно в Pro App",
@@ -801,7 +803,7 @@ export interface TimeOffPlan {
  * У выходного исполняются только они — новая строка в выходной не пишется, и
  * снять старую половину правки значило бы потерять недоступность целиком.
  */
-function plainRemovals(draft: DayDraft): string[] {
+export function plainRemovals(draft: DayDraft): string[] {
   const replaced = new Set(draft.added.map((a) => a.replaces).filter((id) => id !== undefined));
   return draft.removedIds.filter((id) => !replaced.has(id));
 }

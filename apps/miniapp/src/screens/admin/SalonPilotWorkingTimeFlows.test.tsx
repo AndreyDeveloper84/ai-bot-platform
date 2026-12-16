@@ -635,6 +635,45 @@ describe("хвосты ревью: выходной, чужая правка с�
     expect(screen.queryByRole("heading", { name: "Откройте приложение заново" })).not.toBeInTheDocument();
   });
 
+  it("менять нечего, а дату тем временем изменили — «могло измениться», а не «сохранять нечего»", async () => {
+    await openDay();
+    catalog.date = { is_working_day: false, start: null, end: null, break_start: null, break_end: null, note: "" };
+
+    pressSave();
+
+    expect(await screen.findByText("Расписание могло измениться")).toBeInTheDocument();
+    expect(screen.queryByText(/сохранять нечего/)).not.toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Рабочий день" })).not.toBeChecked();
+  });
+
+  it("снятие, сделанное до чужого выходного, названо на экране, а не идёт молча", async () => {
+    catalog.offs = [{ ...ROW }];
+    await openDay();
+    fireEvent.click(screen.getByRole("button", { name: /Удалить: 13:00/ }));
+
+    catalog.date = { is_working_day: false, start: null, end: null, break_start: null, break_end: null, note: "" };
+    await reopenDay();
+
+    expect(screen.getByText(/будет снята недоступность: 13:00 – 15:00 · Личные дела/)).toBeInTheDocument();
+  });
+
+  it("403 посреди шагов и права забрали — на экране живое, несделанное ждёт на устройстве", async () => {
+    catalog.fail.put = () => {
+      catalog.writable = false;
+      return new ApiError(403, "salon_write_refused", "");
+    };
+    await openDay();
+
+    await addOff("13:00", "15:00", "Личные дела");
+    fireEvent.change(screen.getByLabelText("Окончание"), { target: { value: "18:00" } });
+    pressSave();
+    expect((await screen.findAllByText("Недостаточно прав")).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+
+    expect(screen.getByLabelText("Окончание")).toHaveValue("19:00");
+    expect(window.localStorage.getItem(DRAFT_KEY)).toContain("18:00");
+  });
+
   it("«Сбросить» недоступна, пока идёт запись", async () => {
     await openDay();
     fireEvent.change(screen.getByLabelText("Окончание"), { target: { value: "18:00" } });

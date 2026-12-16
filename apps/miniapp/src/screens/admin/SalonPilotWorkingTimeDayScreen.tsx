@@ -78,6 +78,7 @@ import {
   listsUnreadable,
   loadDraft,
   offSignature,
+  plainRemovals,
   rebaseDraft,
   salonToday,
   saveDraft,
@@ -312,6 +313,11 @@ export function SalonPilotWorkingTimeDayScreen({ ownerId }: { ownerId: string })
   const past = data ? ymd < data.today : false;
   const readOnly = !data || past || !data.exceptions.writable || unreadable;
   const visible: VisibleTimeOff[] = data && draft ? visibleTimeOff(data.snap, draft) : [];
+  /** Что снимется вместе с выходным: списка строк у выходного на экране нет. */
+  const offRemovals =
+    data && draft && !draft.working && !readOnly
+      ? data.snap.timeOff.filter((o) => o.editable && plainRemovals(draft).includes(o.id))
+      : [];
 
   const onBack = useCallback(() => {
     // Посреди записи не уходим: сбой шага без экрана никто бы не увидел.
@@ -410,13 +416,22 @@ export function SalonPilotWorkingTimeDayScreen({ ownerId }: { ownerId: string })
           succeed(after);
           return true;
         }
-        editDraft(rebaseDraft(after.snap, intent));
+        const rest = rebaseDraft(after.snap, intent);
+        if (after.exceptions.writable && !listsUnreadable(after.exceptions)) {
+          editDraft(rest);
+        } else {
+          // Править больше нельзя: на экране живое, несделанное ждёт в хранилище.
+          if (hasIntent(rest)) saveDraft(ownerId, masterId, ymd, rest);
+          else clearDraft(ownerId, masterId, ymd);
+          setDraft(freshDraft(after.snap, fallbackInterval(after.schedule)));
+          setRestored(false);
+        }
       } catch {
         /* кадр отказа покажется и без свежего чтения */
       }
       return false;
     },
-    [masterId, ymd, replaceData, editDraft, succeed],
+    [ownerId, masterId, ymd, replaceData, editDraft, succeed],
   );
 
   // Кадр 9 обещает проверить самим: один раз — сразу после входа. Черновик в
@@ -480,17 +495,6 @@ export function SalonPilotWorkingTimeDayScreen({ ownerId }: { ownerId: string })
       setMode({ kind: "forbidden" });
       return;
     }
-    // Сохранять нечего — так и сказать, не прося «открыть заново» ради пустоты.
-    if (stepsFor(data.snap, rebaseDraft(data.snap, draft)).length === 0) {
-      setMessage(WT_COPY.day.nothingToSave);
-      setMode({ kind: "edit" });
-      return;
-    }
-    if (writeWindowClosed(appStartedAtMs())) {
-      saveDraft(ownerId, masterId, ymd, draft);
-      setMode({ kind: "reopen" });
-      return;
-    }
     setMode({ kind: "saving" });
     try {
       const live = await readDay(masterId, ymd);
@@ -509,6 +513,13 @@ export function SalonPilotWorkingTimeDayScreen({ ownerId }: { ownerId: string })
       if (steps.length === 0) {
         setMessage(WT_COPY.day.nothingToSave);
         setMode({ kind: "edit" });
+        return;
+      }
+      // Окно записи — после чтения: «сохранять нечего» и «расписание могло
+      // измениться» говорятся и за его пределами, читать можно всегда.
+      if (writeWindowClosed(appStartedAtMs())) {
+        saveDraft(ownerId, masterId, ymd, draft);
+        setMode({ kind: "reopen" });
         return;
       }
 
@@ -920,12 +931,21 @@ export function SalonPilotWorkingTimeDayScreen({ ownerId }: { ownerId: string })
                 </section>
               </>
             ) : (
-              <WtStateCard
-                tone="neutral"
-                icon={<IconCalendar />}
-                title={WT_COPY.day.dayOffTitle}
-                body={WT_COPY.day.dayOffBody}
-              />
+              <>
+                <WtStateCard
+                  tone="neutral"
+                  icon={<IconCalendar />}
+                  title={WT_COPY.day.dayOffTitle}
+                  body={WT_COPY.day.dayOffBody}
+                />
+                {/* В выходной списка недоступности нет — снятие не должно идти молча. */}
+                {offRemovals.length > 0 ? (
+                  <p className="wt-note">
+                    {WT_COPY.day.offRemovals}{" "}
+                    {offRemovals.map((o) => `${o.from} – ${o.to} · ${o.reason}`).join("; ")}
+                  </p>
+                ) : null}
+              </>
             )}
 
             {message ? (
