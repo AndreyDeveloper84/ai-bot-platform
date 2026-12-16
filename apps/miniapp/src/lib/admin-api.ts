@@ -57,7 +57,16 @@ async function requestWithResponse<T>(
     headers.set("Content-Type", "application/json");
   }
 
-  const res = await fetch(path, { ...init, headers });
+  let res: Response;
+  try {
+    res = await fetch(path, { ...init, headers });
+  } catch (err) {
+    // Сбой самого fetch — связи нет или ответ не дошёл. Помета, а не новый тип:
+    // потребители по-прежнему видят TypeError, а экран записи отличает обрыв
+    // от ошибки разбора пришедшего ответа (DRF-2936).
+    if (err instanceof TypeError) (err as TypeError & { fetchFailed?: boolean }).fetchFailed = true;
+    throw err;
+  }
   if (!res.ok) {
     let parsed: ErrorBody = { error: "http_error", detail: res.statusText };
     try {

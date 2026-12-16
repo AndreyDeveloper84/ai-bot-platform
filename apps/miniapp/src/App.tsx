@@ -381,7 +381,7 @@ function adminRouteElements(me: MeResponse): React.ReactNode {
         path="/admin/working-time/:masterId/:date"
         element={
           canOpenSalonPilot(me) ? (
-            <SalonPilotWorkingTimeDayScreen />
+            <SalonPilotWorkingTimeDayScreen ownerId={me.user.id} />
           ) : (
             <AdminSectionDeniedScreen me={me} section="Рабочее время" />
           )

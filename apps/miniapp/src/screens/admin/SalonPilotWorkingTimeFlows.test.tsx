@@ -76,7 +76,7 @@ const mocked = {
 
 /** Пятница; будущая дата — правка открыта. */
 const DAY = "2031-01-10";
-const DRAFT_KEY = `max:wt-draft:m-1:${DAY}`;
+const DRAFT_KEY = `max:wt-draft:u-1:m-1:${DAY}`;
 const NONE = { state: "none" as const, rows: [], seen_fields: [] };
 
 interface Off {
@@ -98,10 +98,11 @@ interface DateRow {
 type Door = "create" | "removeOff" | "put" | "removeExc";
 
 /**
- * Сбой записи: ошибка — запись НЕ легла; `"lost"` — легла, а ответ потерян.
+ * Сбой записи: ошибка — запись НЕ легла; `"lost"` — легла, а ответ потерян;
+ * `"garbled"` — легла, ответ пришёл, а разобрать его не вышло.
  * `n` — номер вызова этой двери с начала теста.
  */
-type Failure = (n: number) => ApiError | "lost" | undefined;
+type Failure = (n: number) => ApiError | "lost" | "garbled" | undefined;
 
 const catalog = {
   date: null as DateRow | null,
@@ -110,6 +111,8 @@ const catalog = {
   /** Обед дня недели в шаблоне (пн–сб); `null` — без обеда. */
   lunch: null as [string, string] | null,
   fail: {} as Partial<Record<Door, Failure>>,
+  /** Право писать у того, кто открыл экран (`exceptions.writable`). */
+  writable: true,
   calls: { create: 0, removeOff: 0, put: 0, removeExc: 0 } as Record<Door, number>,
 };
 
@@ -119,6 +122,7 @@ function resetCatalog() {
   catalog.seq = 1;
   catalog.lunch = null;
   catalog.fail = {};
+  catalog.writable = true;
   catalog.calls = { create: 0, removeOff: 0, put: 0, removeExc: 0 };
 }
 
@@ -176,7 +180,7 @@ function exceptionsNow(): MasterExceptions {
       : NONE,
     closures: NONE,
     unreadable_lists: [],
-    writable: true,
+    writable: catalog.writable,
   };
 }
 
@@ -191,15 +195,19 @@ function noBookings(): ScheduleImpact {
   };
 }
 
-/** Сбой этой двери на этом вызове: бросить до записи или пометить «ответ потерян». */
-function failureFor(door: Door): "lost" | null {
+const LOST = () => new ApiError(503, "salon_write_outcome_unknown", "");
+
+/**
+ * Сбой этой двери на этом вызове: бросить до записи — или вернуть ошибку,
+ * которую дверь бросит ПОСЛЕ того, как запись легла.
+ */
+function failureFor(door: Door): Error | null {
   catalog.calls[door] += 1;
   const outcome = catalog.fail[door]?.(catalog.calls[door]);
   if (outcome instanceof ApiError) throw outcome;
-  return outcome === "lost" ? "lost" : null;
+  if (outcome === "lost") return LOST();
+  return outcome === "garbled" ? new SyntaxError("Unexpected token < in JSON") : null;
 }
-
-const LOST = () => new ApiError(503, "salon_write_outcome_unknown", "");
 
 /**
  * Перерыв, который сервер запишет с новыми часами (`_prepare_date_exception`):
@@ -256,7 +264,7 @@ function installCatalog() {
       row = { id: `off-${catalog.seq++}`, from: body.from, to: body.to, reason: body.reason };
       catalog.offs.push(row);
     }
-    if (lost) throw LOST();
+    if (lost) throw lost;
     return {
       row: {
         id: row.id,
@@ -272,7 +280,7 @@ function installCatalog() {
     const at = catalog.offs.findIndex((o) => o.id === id);
     if (at < 0) throw new ApiError(404, "not_found", "");
     catalog.offs.splice(at, 1);
-    if (lost) throw LOST();
+    if (lost) throw lost;
   });
   mocked.put.mockImplementation(async (_master, body) => {
     const lost = failureFor("put");
@@ -288,7 +296,7 @@ function installCatalog() {
       break_end: brk?.[1] ?? null,
       note: catalog.date?.note ?? "",
     };
-    if (lost) throw LOST();
+    if (lost) throw lost;
     return {
       id: "exc-1",
       date: DAY,
@@ -304,7 +312,7 @@ function installCatalog() {
     const lost = failureFor("removeExc");
     if (!catalog.date) throw new ApiError(404, "not_found", "");
     catalog.date = null;
-    if (lost) throw LOST();
+    if (lost) throw lost;
   });
 }
 
@@ -313,7 +321,7 @@ function renderDay() {
     <MemoryRouter initialEntries={[`/admin/working-time/m-1/${DAY}`]}>
       <Routes>
         <Route path="/admin/working-time/:masterId" element={<p>неделя мастера</p>} />
-        <Route path="/admin/working-time/:masterId/:date" element={<SalonPilotWorkingTimeDayScreen />} />
+        <Route path="/admin/working-time/:masterId/:date" element={<SalonPilotWorkingTimeDayScreen ownerId="u-1" />} />
         <Route path="*" element={<p>другой экран</p>} />
       </Routes>
     </MemoryRouter>,
@@ -537,14 +545,117 @@ describe("401/403 посреди шагов", () => {
     expect(await screen.findByText("Недостаточно прав")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
 
-    // Строка уже легла — первое нажатие показывает это, второе пишет часы.
-    pressSave();
-    expect(await screen.findByText("Расписание могло измениться")).toBeInTheDocument();
+    // Строка уже легла, и дата перечитана сразу после отказа: в черновике
+    // остались только часы — нажатие дописывает их без «могло измениться».
+    expect(screen.getByText("13:00 – 15:00")).toBeInTheDocument();
     pressSave();
 
     expect(await screen.findByRole("heading", { name: "График обновлён" })).toBeInTheDocument();
     expect(intervals()).toEqual(["13:00-15:00 Личные дела"]);
     expect(catalog.date).toMatchObject({ start: "10:00", end: "18:00" });
     expect(mocked.createOff).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("хвосты ревью: выходной, чужая правка строки, режим чтения", () => {
+  const ROW = { id: "c", from: "13:00", to: "15:00", reason: "Личные дела" };
+
+  it("снял недоступность и поставил выходной — строка снята и в каталоге", async () => {
+    catalog.offs = [{ ...ROW }];
+    await openDay();
+
+    fireEvent.click(screen.getByRole("button", { name: /Удалить: 13:00/ }));
+    fireEvent.click(screen.getByRole("switch", { name: "Рабочий день" }));
+    pressSave();
+
+    expect(await screen.findByRole("heading", { name: "График обновлён" })).toBeInTheDocument();
+    expect(catalog.date).toMatchObject({ is_working_day: false });
+    expect(intervals()).toEqual([]);
+  });
+
+  it("изменил недоступность и поставил выходной — прежняя строка цела", async () => {
+    catalog.offs = [{ ...ROW }];
+    await openDay();
+
+    await editOff(/Изменить: 13:00/, { to: "16:00" });
+    fireEvent.click(screen.getByRole("switch", { name: "Рабочий день" }));
+    pressSave();
+
+    expect(await screen.findByRole("heading", { name: "График обновлён" })).toBeInTheDocument();
+    expect(catalog.date).toMatchObject({ is_working_day: false });
+    expect(intervals()).toEqual(["13:00-15:00 Личные дела"]);
+    expect(mocked.createOff).not.toHaveBeenCalled();
+    expect(mocked.removeOff).not.toHaveBeenCalled();
+  });
+
+  it("снятую строку изменили на месте — она возвращается на экран и не снимается", async () => {
+    catalog.offs = [{ ...ROW }];
+    await openDay();
+
+    fireEvent.click(screen.getByRole("button", { name: /Удалить: 13:00/ }));
+    // Тот же номер, другой вид: в Pro App строку передвинули.
+    catalog.offs = [{ id: "c", from: "14:00", to: "16:00", reason: "Больничный" }];
+    pressSave();
+
+    expect(await screen.findByText("Расписание могло измениться")).toBeInTheDocument();
+    expect(screen.getByText("14:00 – 16:00")).toBeInTheDocument();
+    pressSave();
+    expect(await screen.findByText(/сохранять нечего/)).toBeInTheDocument();
+    expect(intervals()).toEqual(["14:00-16:00 Больничный"]);
+    expect(mocked.removeOff).not.toHaveBeenCalled();
+  });
+
+  it("права забрали: показывается живое, а черновик не стёрт уходом с экрана", async () => {
+    await openDay();
+    fireEvent.change(screen.getByLabelText("Окончание"), { target: { value: "18:00" } });
+    expect(window.localStorage.getItem(DRAFT_KEY)).not.toBeNull();
+
+    catalog.writable = false;
+    await reopenDay();
+
+    expect(screen.getByLabelText("Окончание")).toHaveValue("19:00");
+    expect(screen.queryByText(/которые вы не сохранили, восстановлены/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Назад" }));
+    expect(await screen.findByText("неделя мастера")).toBeInTheDocument();
+    expect(window.localStorage.getItem(DRAFT_KEY)).not.toBeNull();
+
+    // Право вернули в пределах срока черновика — правка на месте.
+    catalog.writable = true;
+    await reopenDay();
+    expect(screen.getByLabelText("Окончание")).toHaveValue("18:00");
+  });
+
+  it("окно записи закрыто, а менять нечего — «сохранять нечего», без «откройте заново»", async () => {
+    clock.startedAt = Date.now() - 20 * 60 * 1000;
+    await openDay();
+
+    pressSave();
+
+    expect(await screen.findByText(/сохранять нечего/)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Откройте приложение заново" })).not.toBeInTheDocument();
+  });
+
+  it("«Сбросить» недоступна, пока идёт запись", async () => {
+    await openDay();
+    fireEvent.change(screen.getByLabelText("Окончание"), { target: { value: "18:00" } });
+    await reopenDay();
+    mocked.put.mockImplementationOnce(() => new Promise(() => undefined));
+
+    pressSave();
+
+    await settleScenario();
+    expect(screen.getByRole("button", { name: "Сбросить" })).toBeDisabled();
+  });
+
+  it("ответ пришёл, а разобрать его не вышло — экран перечитывает и говорит, что легло", async () => {
+    catalog.fail.put = () => "garbled";
+    await openDay();
+
+    fireEvent.change(screen.getByLabelText("Окончание"), { target: { value: "18:00" } });
+    pressSave();
+
+    expect(await screen.findByRole("heading", { name: "График обновлён" })).toBeInTheDocument();
+    expect(catalog.date).toMatchObject({ start: "10:00", end: "18:00" });
+    expect(mocked.put).toHaveBeenCalledTimes(1);
   });
 });

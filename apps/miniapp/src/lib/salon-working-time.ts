@@ -586,6 +586,16 @@ export interface AddedTimeOff {
   from: string;
   to: string;
   reason: string;
+  /**
+   * Правка сохранённой строки: номер строки, которую эта заменяет. Снятие
+   * такой строки — половина правки, а не самостоятельное «убрать».
+   */
+  replaces?: string;
+}
+
+/** Вид строки недоступности — для сверки «та же ли она, что видел человек». */
+export function offSignature(o: { from: string; to: string; reason: string }): string {
+  return `${o.from}-${o.to}:${o.reason.trim()}`;
 }
 
 /**
@@ -611,6 +621,12 @@ export interface DayDraft {
   added: AddedTimeOff[];
   /** Сохранённые строки, которые человек снял (правка = снятие + новая). */
   removedIds: string[];
+  /**
+   * Какой человек видел снятую строку (`offSignature`), по её номеру. Строку
+   * с тем же номером, но другим видом, изменил кто-то ещё — снимать её по
+   * старому намерению нельзя. Нет записи (черновик прежней версии) — сверки нет.
+   */
+  removedBasis?: Record<string, string>;
 }
 
 export function freshDraft(snap: DaySnapshot, fallback: [string, string]): DayDraft {
@@ -670,21 +686,45 @@ export function visibleTimeOff(snap: DaySnapshot, draft: DayDraft): VisibleTimeO
  * * часы, совпавшие с живыми, — больше не изменение; не тронутые — живые;
  * * часы, которые после начала правки изменил кто-то другой, — живые: правка
  *   человека легла бы поверх чужой, которой он не видел. Экран показывает
- *   новые часы под «Расписание могло измениться», решает человек.
+ *   новые часы под «Расписание могло измениться», решает человек;
+ * * снятие строки, которую после этого изменили на месте, — отменяется.
  */
 export function rebaseDraft(snap: DaySnapshot, draft: DayDraft): DayDraft {
   const live = snap.timeOff.filter((o) => o.editable);
-  let removedIds = draft.removedIds.filter((id) => live.some((o) => o.id === id));
-  const added: AddedTimeOff[] = [];
+  const liveById = new Map(live.map((o) => [o.id, o]));
+  const basis = draft.removedBasis ?? {};
+  /** Какой человек видел строку, когда снимал её; без записи — какая она сейчас. */
+  const seen = (id: string): string | null => {
+    const row = liveById.get(id);
+    return basis[id] ?? (row ? offSignature(row) : null);
+  };
+  let removedIds = draft.removedIds.filter((id) => liveById.has(id));
+
+  // «Снял и вернул ту же» — пара ничего не меняет. Сверка — с тем, что человек
+  // видел: строку могли изменить на месте, а пара всё равно пустая.
+  const unpaired: AddedTimeOff[] = [];
   for (const item of draft.added) {
-    const pair = live.find((o) => removedIds.includes(o.id) && sameOff(o, item));
-    if (pair) {
-      removedIds = removedIds.filter((id) => id !== pair.id);
-      continue;
-    }
-    if (live.some((o) => !removedIds.includes(o.id) && sameOff(o, item))) continue;
-    added.push(item);
+    const pair = removedIds.find((id) => seen(id) === offSignature(item));
+    if (pair) removedIds = removedIds.filter((id) => id !== pair);
+    else unpaired.push(item);
   }
+
+  // Строку изменили на месте (номер тот же, вид другой) — снятие отменяется:
+  // человек снимал не её. Она снова на экране, решает он.
+  removedIds = removedIds.filter((id) => {
+    const row = liveById.get(id);
+    return basis[id] === undefined || (row !== undefined && basis[id] === offSignature(row));
+  });
+
+  const added = unpaired.filter(
+    (item) => !live.some((o) => !removedIds.includes(o.id) && sameOff(o, item)),
+  );
+  const removedBasis: Record<string, string> = {};
+  for (const id of removedIds) {
+    const value = basis[id];
+    if (value !== undefined) removedBasis[id] = value;
+  }
+
   const layer = snapshotLayer(snap);
   const foreignHours = !sameLayer(draft.basisLayer, layer);
   const hoursTouched = draft.hoursTouched && !foreignHours && !sameLayer(draftLayer(draft), layer);
@@ -697,6 +737,7 @@ export function rebaseDraft(snap: DaySnapshot, draft: DayDraft): DayDraft {
     end: hoursTouched ? draft.end : (layer.end ?? draft.end),
     added,
     removedIds,
+    removedBasis,
   };
 }
 
@@ -755,12 +796,22 @@ export interface TimeOffPlan {
   remove: DayTimeOff[];
 }
 
+/**
+ * Снятия, которые не половина правки: строку убрали, ничем не заменив.
+ * У выходного исполняются только они — новая строка в выходной не пишется, и
+ * снять старую половину правки значило бы потерять недоступность целиком.
+ */
+function plainRemovals(draft: DayDraft): string[] {
+  const replaced = new Set(draft.added.map((a) => a.replaces).filter((id) => id !== undefined));
+  return draft.removedIds.filter((id) => !replaced.has(id));
+}
+
 export function timeOffPlanFor(snap: DaySnapshot, draft: DayDraft): TimeOffPlan {
-  if (!draft.working) return { create: [], remove: [] };
   const rebased = rebaseDraft(snap, draft);
+  const removeIds = draft.working ? rebased.removedIds : plainRemovals(rebased);
   return {
-    create: rebased.added,
-    remove: snap.timeOff.filter((o) => o.editable && rebased.removedIds.includes(o.id)),
+    create: draft.working ? rebased.added : [],
+    remove: snap.timeOff.filter((o) => o.editable && removeIds.includes(o.id)),
   };
 }
 
@@ -835,9 +886,11 @@ export function stepsFor(snap: DaySnapshot, draft: DayDraft): Step[] {
 /** Живое состояние даты исполнило намерения — правка применена. */
 export function draftApplied(snap: DaySnapshot, draft: DayDraft): boolean {
   if (draft.hoursTouched && !sameLayer(snapshotLayer(snap), draftLayer(draft))) return false;
-  if (!draft.working) return true;
   const live = snap.timeOff.filter((o) => o.editable);
-  if (draft.removedIds.some((id) => live.some((o) => o.id === id))) return false;
+  const removals = draft.working ? draft.removedIds : plainRemovals(draft);
+  if (removals.some((id) => live.some((o) => o.id === id))) return false;
+  // В выходной новая недоступность не пишется — ждать её нечего.
+  if (!draft.working) return true;
   return draft.added.every((item) => live.some((o) => sameOff(o, item)));
 }
 
@@ -908,6 +961,12 @@ export type WriteFailure =
   | { kind: "forbidden" }
   /** Ушло, ответ потерян: могло записаться. Только перечитывание скажет. */
   | { kind: "unknown" }
+  /**
+   * Сбой не от сервера и не от сети (ответ пришёл, а разобрать его не вышло;
+   * ошибка в самом экране): легло или нет — неизвестно, но ждать нечего.
+   * Перечитать сразу и решить по прочитанному.
+   */
+  | { kind: "unsure" }
   /** Снимать уже нечего — сделано (404 на снятии). */
   | { kind: "gone" }
   | { kind: "break_crosses"; from: string; to: string }
@@ -926,6 +985,8 @@ export function classifyWriteError(err: unknown, step: Step["kind"] = "date_put"
     // 502/504 без тела — ответ потерян по дороге.
     if ((err.status === 502 || err.status === 504) && err.slug === "http_error") return { kind: "unknown" };
     if (err.status === 404) {
+      // «Мастер не найден» — не «уже снято»: ничего не делалось.
+      if (err.details?.reason === "master_not_found") return { kind: "failed" };
       return step === "time_off_delete" || step === "date_delete" ? { kind: "gone" } : { kind: "failed" };
     }
     if (err.status === 400 && err.details?.reason === "template_break_crosses_hours") {
@@ -936,8 +997,22 @@ export function classifyWriteError(err: unknown, step: Step["kind"] = "date_put"
     return { kind: "failed" };
   }
   // fetch бросает TypeError, когда запрос ушёл, а ответ не пришёл.
-  if (err instanceof TypeError) return { kind: "unknown" };
-  return { kind: "failed" };
+  if (isNetworkFailure(err)) return { kind: "unknown" };
+  return { kind: "unsure" };
+}
+
+/** Слова, которыми fetch называет обрыв связи (Chromium, WebKit, Gecko). */
+const FETCH_FAILURE = /failed to fetch|load failed|networkerror|network request failed/i;
+
+/**
+ * Обрыв связи, а не ошибка разбора: помета `fetchFailed` двери запросов
+ * (`lib/admin-api`), слова fetch или «нет сети» у самого устройства.
+ */
+function isNetworkFailure(err: unknown): boolean {
+  if (!(err instanceof TypeError)) return false;
+  if ((err as { fetchFailed?: unknown }).fetchFailed === true) return true;
+  if (FETCH_FAILURE.test(err.message)) return true;
+  return typeof navigator !== "undefined" && navigator.onLine === false;
 }
 
 // ---------------------------------------------------------------------------
@@ -966,14 +1041,28 @@ const DRAFT_PREFIX = "max:wt-draft:";
 /** Черновик переживает переоткрытие Mini App — но не дольше часа с последней правки. */
 export const DRAFT_TTL_MS = 60 * 60 * 1000;
 
-function draftKey(masterId: string, ymd: string): string {
-  return `${DRAFT_PREFIX}${masterId}:${ymd}`;
+/**
+ * Ключ несёт человека (`me.user.id`): на общем устройстве второй сотрудник
+ * не видит и не стирает черновик первого. Ключи прежнего вида (без человека)
+ * не читаются — их убирает `sweepDrafts`.
+ */
+function draftKey(ownerId: string, masterId: string, ymd: string): string {
+  return `${DRAFT_PREFIX}${ownerId}:${masterId}:${ymd}`;
 }
 
 /** Пишется только по правке человека: открытие даты срок черновика не продлевает. */
-export function saveDraft(masterId: string, ymd: string, draft: DayDraft, nowMs: number = Date.now()): void {
+export function saveDraft(
+  ownerId: string,
+  masterId: string,
+  ymd: string,
+  draft: DayDraft,
+  nowMs: number = Date.now(),
+): void {
   try {
-    window.localStorage.setItem(draftKey(masterId, ymd), JSON.stringify({ savedAt: nowMs, draft }));
+    window.localStorage.setItem(
+      draftKey(ownerId, masterId, ymd),
+      JSON.stringify({ savedAt: nowMs, draft }),
+    );
   } catch {
     /* частный режим / квота — черновик просто не переживёт переоткрытие */
   }
@@ -990,6 +1079,12 @@ function isLayer(v: unknown): v is DayLayer {
   return typeof l.working === "boolean" && time(l.start) && time(l.end);
 }
 
+function isBasisMap(v: unknown): boolean {
+  if (v === undefined) return true;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  return Object.values(v as Record<string, unknown>).every(isText);
+}
+
 function isDraft(v: unknown): v is DayDraft {
   if (!v || typeof v !== "object") return false;
   const d = v as Record<string, unknown>;
@@ -1002,33 +1097,83 @@ function isDraft(v: unknown): v is DayDraft {
     isText(d.end) &&
     Array.isArray(d.removedIds) &&
     d.removedIds.every(isText) &&
+    isBasisMap(d.removedBasis) &&
     Array.isArray(d.added) &&
     d.added.every((a) => {
       const r = a as Record<string, unknown> | null;
-      return !!r && isText(r.key) && isText(r.from) && isText(r.to) && isText(r.reason);
+      return (
+        !!r &&
+        isText(r.key) &&
+        isText(r.from) &&
+        isText(r.to) &&
+        isText(r.reason) &&
+        (r.replaces === undefined || isText(r.replaces))
+      );
     })
   );
 }
 
-export function loadDraft(masterId: string, ymd: string, nowMs: number = Date.now()): DayDraft | null {
+/** Разобранный и не просроченный черновик из строки хранилища, иначе `null`. */
+function readStored(raw: string, nowMs: number): DayDraft | null {
+  const parsed = JSON.parse(raw) as { savedAt?: unknown; draft?: unknown } | null;
+  if (!parsed || typeof parsed.savedAt !== "number") return null;
+  if (nowMs - parsed.savedAt > DRAFT_TTL_MS || !isDraft(parsed.draft)) return null;
+  return parsed.draft;
+}
+
+export function loadDraft(
+  ownerId: string,
+  masterId: string,
+  ymd: string,
+  nowMs: number = Date.now(),
+): DayDraft | null {
   try {
-    const raw = window.localStorage.getItem(draftKey(masterId, ymd));
+    const key = draftKey(ownerId, masterId, ymd);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { savedAt?: unknown; draft?: unknown };
-    if (typeof parsed.savedAt !== "number" || nowMs - parsed.savedAt > DRAFT_TTL_MS || !isDraft(parsed.draft)) {
-      window.localStorage.removeItem(draftKey(masterId, ymd));
-      return null;
-    }
-    return parsed.draft;
+    const draft = readStored(raw, nowMs);
+    if (!draft) window.localStorage.removeItem(key);
+    return draft;
   } catch {
     return null;
   }
 }
 
-export function clearDraft(masterId: string, ymd: string): void {
+export function clearDraft(ownerId: string, masterId: string, ymd: string): void {
   try {
-    window.localStorage.removeItem(draftKey(masterId, ymd));
+    window.localStorage.removeItem(draftKey(ownerId, masterId, ymd));
   } catch {
     /* нечего снимать */
+  }
+}
+
+/**
+ * Подмести черновики: просроченные, неразбираемые и прежнего вида (без
+ * человека в ключе) — чьи бы они ни были. Живые чужие не трогаются.
+ */
+export function sweepDrafts(nowMs: number = Date.now()): void {
+  try {
+    const storage = window.localStorage;
+    // Сначала собрать ключи: удаление на ходу сдвигает номера.
+    const keys: string[] = [];
+    for (let i = 0; i < storage.length; i += 1) {
+      const key = storage.key(i);
+      if (key?.startsWith(DRAFT_PREFIX)) keys.push(key);
+    }
+    for (const key of keys) {
+      // владелец : мастер : дата — три части; у прежнего ключа их две.
+      const wellFormed = key.slice(DRAFT_PREFIX.length).split(":").length === 3;
+      let alive = false;
+      if (wellFormed) {
+        try {
+          alive = readStored(storage.getItem(key) ?? "", nowMs) !== null;
+        } catch {
+          alive = false;
+        }
+      }
+      if (!alive) storage.removeItem(key);
+    }
+  } catch {
+    /* хранилища нет — подметать нечего */
   }
 }

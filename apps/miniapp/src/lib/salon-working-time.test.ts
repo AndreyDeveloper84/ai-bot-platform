@@ -8,7 +8,7 @@
  * * правка одной причины — новая строка и снятие старой, а не «снять всё»;
  * * чужая недоступность, появившаяся после открытия, не снимается вовсе.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import type {
   MasterDay,
@@ -21,6 +21,7 @@ import type {
 import { ApiError } from "./api";
 import {
   classifyWriteError,
+  clearDraft,
   closingWindows,
   conflictRows,
   coversWholeDay,
@@ -30,10 +31,14 @@ import {
   freshDraft,
   isYmd,
   launchAgeSeconds,
+  loadDraft,
+  offSignature,
   rebaseDraft,
+  saveDraft,
   snapshotKey,
   snapshotOf,
   stepsFor,
+  sweepDrafts,
   timeOffOn,
   visibleTimeOff,
   weekRangeLabel,
@@ -228,6 +233,118 @@ describe("снимается только снятое человеком", () =
   it("снятие строки, которой уже нет, — сделано", () => {
     const draft: DayDraft = { ...fresh(withOffs([off("13:00", "15:00", "gone")])), removedIds: ["gone"] };
     expect(rebaseDraft(snap(), draft).removedIds).toEqual([]);
+  });
+});
+
+describe("снятую строку изменили на месте — тот же номер, другой вид", () => {
+  const opened = withOffs([off("13:00", "15:00", "row")]);
+  const seen = { row: offSignature({ from: "13:00", to: "15:00", reason: "Личные дела" }) };
+  // Пока человек правил, строку в Pro App передвинули, номер остался прежним.
+  const moved = snap(withOffs([off("14:00", "16:00", "row", "Больничный")]));
+
+  it("снятие отменяется: человек снимал не эту строку, она снова на экране", () => {
+    const draft: DayDraft = { ...fresh(opened), removedIds: ["row"], removedBasis: seen };
+
+    const rebased = rebaseDraft(moved, draft);
+    expect(rebased.removedIds).toEqual([]);
+    expect(rebased.removedBasis).toEqual({});
+    expect(visibleTimeOff(moved, rebased).map((v) => `${v.from}-${v.to}`)).toEqual(["14:00-16:00"]);
+    expect(stepsFor(moved, rebased)).toEqual([]);
+  });
+
+  it("строка не менялась — снятие остаётся, и вид строки едет дальше с черновиком", () => {
+    const draft: DayDraft = { ...fresh(opened), removedIds: ["row"], removedBasis: seen };
+
+    const rebased = rebaseDraft(snap(opened), draft);
+    expect(rebased.removedIds).toEqual(["row"]);
+    expect(rebased.removedBasis).toEqual(seen);
+  });
+
+  it("правка строки и чужая правка её же: чужая остаётся, своя пишется рядом — решает человек", () => {
+    const draft: DayDraft = {
+      ...fresh(opened),
+      removedIds: ["row"],
+      removedBasis: seen,
+      added: [{ key: "n", from: "13:00", to: "16:00", reason: "Личные дела", replaces: "row" }],
+    };
+
+    const rebased = rebaseDraft(moved, draft);
+    expect(visibleTimeOff(moved, rebased).map((v) => `${v.from}-${v.to}`)).toEqual(["13:00-16:00", "14:00-16:00"]);
+    expect(stepsFor(moved, rebased).map((s) => s.kind)).toEqual(["time_off_create"]);
+  });
+
+  it("«снял и вернул ту же», а строку изменили: пара пустая — ни снятия, ни дубля", () => {
+    const draft: DayDraft = {
+      ...fresh(opened),
+      removedIds: ["row"],
+      removedBasis: seen,
+      added: [{ key: "n", from: "13:00", to: "15:00", reason: "Личные дела" }],
+    };
+
+    expect(stepsFor(moved, rebaseDraft(moved, draft))).toEqual([]);
+  });
+
+  it("черновик прежней версии (вида строки не помнит) — снятие по номеру, как раньше", () => {
+    const draft: DayDraft = { ...fresh(opened), removedIds: ["row"] };
+
+    expect(rebaseDraft(moved, draft).removedIds).toEqual(["row"]);
+  });
+});
+
+describe("выходной и недоступность", () => {
+  const ex = withOffs([off("13:00", "15:00", "row")]);
+  const dayOff = { hoursTouched: true, working: false } as const;
+
+  it("снял недоступность и поставил выходной — строка снимается и в каталоге", () => {
+    const draft: DayDraft = { ...fresh(ex), ...dayOff, removedIds: ["row"] };
+
+    // Выходной закрывает время — первым; снятие открывает — после.
+    expect(stepsFor(snap(ex), draft).map((s) => s.kind)).toEqual(["date_put", "time_off_delete"]);
+    const offOnly = snap(
+      exceptions({
+        time_off: ex.time_off,
+        exceptions: {
+          state: "parsed",
+          rows: [
+            {
+              id: "exc-1",
+              date: DAY,
+              is_working_day: false,
+              start: null,
+              end: null,
+              break_start: null,
+              break_end: null,
+              has_note: false,
+            },
+          ],
+          seen_fields: [],
+        },
+      }),
+    );
+    // Выходной лёг, строка ещё на месте — это не «всё сохранено».
+    expect(draftApplied(offOnly, draft)).toBe(false);
+  });
+
+  it("изменил недоступность и поставил выходной — прежняя строка остаётся: новую в выходной не пишут", () => {
+    const draft: DayDraft = {
+      ...fresh(ex),
+      ...dayOff,
+      removedIds: ["row"],
+      added: [{ key: "n", from: "13:00", to: "16:00", reason: "Личные дела", replaces: "row" }],
+    };
+
+    expect(stepsFor(snap(ex), draft).map((s) => s.kind)).toEqual(["date_put"]);
+  });
+
+  it("«снял и вернул ту же» и выходной — строка не снимается", () => {
+    const draft: DayDraft = {
+      ...fresh(ex),
+      ...dayOff,
+      removedIds: ["row"],
+      added: [{ key: "n", from: "13:00", to: "15:00", reason: "Личные дела" }],
+    };
+
+    expect(stepsFor(snap(ex), draft).map((s) => s.kind)).toEqual(["date_put"]);
   });
 });
 
@@ -540,6 +657,61 @@ describe("отказы записи", () => {
     expect(classifyWriteError(notFound, "date_delete")).toEqual({ kind: "gone" });
     expect(classifyWriteError(notFound, "time_off_create")).toEqual({ kind: "failed" });
     expect(classifyWriteError(notFound, "date_put")).toEqual({ kind: "failed" });
+  });
+
+  it("404 «мастер не найден» на снятии — отказ, а не «уже снято»", () => {
+    const noMaster = new ApiError(404, "not_found", "", { reason: "master_not_found" });
+    expect(classifyWriteError(noMaster, "time_off_delete")).toEqual({ kind: "failed" });
+    expect(classifyWriteError(noMaster, "date_delete")).toEqual({ kind: "failed" });
+  });
+
+  it("«ответ потерян» — только обрыв связи; прочий сбой — «неизвестно, перечитать сразу»", () => {
+    const marked = Object.assign(new TypeError("сбой запроса"), { fetchFailed: true });
+    expect(classifyWriteError(marked)).toEqual({ kind: "unknown" });
+    expect(classifyWriteError(new TypeError("Load failed"))).toEqual({ kind: "unknown" });
+    // Ответ пришёл, а разобрать его не вышло: запись могла лечь.
+    expect(classifyWriteError(new TypeError("Cannot read properties of undefined"))).toEqual({ kind: "unsure" });
+    expect(classifyWriteError(new SyntaxError("Unexpected token <"))).toEqual({ kind: "unsure" });
+  });
+});
+
+describe("черновик на устройстве — свой у каждого человека и не вечный", () => {
+  const NOW = Date.UTC(2031, 0, 9, 12, 0, 0);
+  const HOUR = 60 * 60 * 1000;
+  const draft: DayDraft = { ...fresh(), hoursTouched: true, end: "18:00" };
+  const keys = () => Object.keys(window.localStorage).sort();
+
+  afterEach(() => window.localStorage.clear());
+
+  it("второй человек на том же устройстве чужого черновика не видит и не стирает", () => {
+    saveDraft("u-1", "m-1", DAY, draft, NOW);
+
+    expect(loadDraft("u-2", "m-1", DAY, NOW)).toBeNull();
+    clearDraft("u-2", "m-1", DAY);
+    expect(loadDraft("u-1", "m-1", DAY, NOW)).toMatchObject({ end: "18:00" });
+  });
+
+  it("подметание снимает просроченное, неразбираемое и ключи прежнего вида; живое остаётся", () => {
+    saveDraft("u-1", "m-1", DAY, draft, NOW);
+    saveDraft("u-2", "m-2", DAY, draft, NOW - 2 * HOUR);
+    window.localStorage.setItem("max:wt-draft:u-3:m-3:2031-01-11", "не json");
+    window.localStorage.setItem(`max:wt-draft:m-1:${DAY}`, JSON.stringify({ savedAt: NOW, draft }));
+    window.localStorage.setItem("max:other", "чужой ключ");
+
+    sweepDrafts(NOW);
+
+    expect(keys()).toEqual(["max:other", `max:wt-draft:u-1:m-1:${DAY}`]);
+  });
+
+  it("кривое поле вида снятых строк — черновик не читается, а не роняет экран", () => {
+    const broken = { ...draft, removedBasis: { row: 5 } };
+    window.localStorage.setItem(
+      `max:wt-draft:u-1:m-1:${DAY}`,
+      JSON.stringify({ savedAt: NOW, draft: broken }),
+    );
+
+    expect(loadDraft("u-1", "m-1", DAY, NOW)).toBeNull();
+    expect(keys()).toEqual([]);
   });
 });
 

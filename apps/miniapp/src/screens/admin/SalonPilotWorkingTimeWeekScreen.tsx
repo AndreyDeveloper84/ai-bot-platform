@@ -95,15 +95,24 @@ export function SalonPilotWorkingTimeWeekScreen() {
   const [openWeekAnyway, setOpenWeekAnyway] = useState(false);
   const ready = useRef(false);
   const weekGiven = params.has("week");
+  /**
+   * Карточка мастера и обычная неделя от выбранной недели не зависят: при
+   * листании и при переходе на неделю салона заново читаются только даты.
+   * Хранятся ответы, а не запросы: отменённый запрос сюда не попадает.
+   */
+  const stable = useRef<{ masterId: string; detail: MasterDetail; schedule: MasterSchedule } | null>(
+    null,
+  );
 
   const load = useCallback(
     async (signal: AbortSignal) => {
       try {
         // Сутки по краям недели: отгул у полуночи салона каталог отдаёт по
         // датам в СВОЁМ поясе и иначе мог бы выпасть из ответа.
+        const kept = stable.current?.masterId === masterId ? stable.current : null;
         const [detail, schedule, exceptions, frame] = await Promise.all([
-          getMasterDetail(masterId, { signal }),
-          getMasterSchedule(masterId, { signal }),
+          kept ? kept.detail : getMasterDetail(masterId, { signal }),
+          kept ? kept.schedule : getMasterSchedule(masterId, { signal }),
           getMasterExceptions(
             masterId,
             { from: addDays(monday, -1), to: addDays(monday, 7) },
@@ -113,6 +122,7 @@ export function SalonPilotWorkingTimeWeekScreen() {
           getMasterDaySchedule(masterId, { from: monday, to: addDays(monday, 6) }, { signal }),
         ]);
         if (signal.aborted) return;
+        stable.current = { masterId, detail, schedule };
         const today = salonToday(frame.tenant_tz);
         // Без явной недели — неделя САЛОНА: у браузера в другом поясе
         // «сегодня» могло оказаться вчерашним понедельником.
@@ -150,7 +160,10 @@ export function SalonPilotWorkingTimeWeekScreen() {
   }, [load, reload]);
 
   // Повтор — через тот же эффект: поздний ответ прежней недели отменён им.
-  const retry = () => setReload((n) => n + 1);
+  const retry = () => {
+    stable.current = null;
+    setReload((n) => n + 1);
+  };
 
   const shiftWeek = (days: number) => setParams({ week: addDays(monday, days) });
 
