@@ -178,7 +178,13 @@ def salon_person_write(
     actor = request.bot_user.pk  # type: ignore[attr-defined]
     master = _master(master_id)
     if master is None:
-        return JsonResponse({"error": "not_found"}, status=404)
+        # The reason tells the screen apart from the catalog's own 404: on a
+        # removal that one reads "already removed", and this one must not —
+        # nothing was done (DRF-2936). A missing master and another salon's
+        # master answer the same, as before.
+        return JsonResponse(
+            {"error": "not_found", "details": {"reason": "master_not_found"}}, status=404
+        )
     try:
         catalog_specialist_id(master)
     except CatalogSpecialistUnresolved:
