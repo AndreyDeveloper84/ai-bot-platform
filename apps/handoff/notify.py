@@ -54,6 +54,7 @@ from apps.audit.services import write_audit
 from apps.channels.max.addressing import MaxAddress, operator_addresses, split_addresses
 from apps.channels.max.outbound import send_message
 from apps.handoff.models import AdminTask
+from apps.tenancy.timezones import salon_zone
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +140,7 @@ def build_admin_task_notification(task: AdminTask) -> str:
     task_type_label = AdminTask.TaskType(task.task_type).label
     reason = (task.reason or "").strip()[:_MAX_REASON_LEN]
     reason_part = f"{task_type_label} — {reason}" if reason else task_type_label
-    when = timezone.localtime(task.created_at).strftime("%d.%m.%Y %H:%M")
+    when = timezone.localtime(task.created_at, salon_zone(task.tenant)).strftime("%d.%m.%Y %H:%M")
     lines = [
         header,
         f"Салон: {task.tenant.name}",

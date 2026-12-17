@@ -19,6 +19,7 @@ import uuid
 from typing import Any
 
 import pytest
+from freezegun import freeze_time
 
 from apps.booking.models import BookingReminder, RemoteBookingProxy
 from apps.eventbus.consumers.booking import (
@@ -154,6 +155,7 @@ def test_no_show_cancels_dialog_created_reminders(tenant, bot_user, proxy):
     assert reminder.status == BookingReminder.Status.CANCELLED
 
 
+@freeze_time(START_AT - dt.timedelta(days=3))
 def test_reschedule_repegs_dialog_created_reminders(tenant, bot_user, proxy):
     reminder = _dialog_reminder(tenant=tenant, bot_user=bot_user)
     new_start = START_AT + dt.timedelta(days=1)
@@ -172,6 +174,7 @@ def test_reschedule_repegs_dialog_created_reminders(tenant, bot_user, proxy):
     )
 
     reminder.refresh_from_db()
+    assert reminder.status == BookingReminder.Status.PENDING
     assert reminder.visit_at == new_start
     assert reminder.scheduled_at == new_start - dt.timedelta(hours=24)
 

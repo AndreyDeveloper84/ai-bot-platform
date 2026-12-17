@@ -53,8 +53,10 @@ from django.utils import timezone
 from apps.audit.services import write_audit
 from apps.booking.models import BookingReminder
 from apps.booking.reminder_lookup import appointment_ref
+from apps.booking.reminder_words import reminder_still_true
 from apps.channels.max.outbound import MaxAPIError, send_message
 from apps.bookings.keyboards import day_before_keyboard
+from apps.tenancy.timezones import salon_zone
 
 # Кто закрыл визит — один предикат и одно имя системного закрывающего
 # на весь контур (решение владельца 30.08).
@@ -106,12 +108,11 @@ def _format_day_before_text(reminder: BookingReminder) -> str:
     """Render the T-24h reminder body.
 
     Voice mirrors :mod:`apps.skills.booking.prompts` (Russian, salon
-    brand voice — warm but compact). The ``visit_at`` is formatted in
-    the project's configured timezone (Moscow per settings); the
-    auto-tz cast happens at format time because ``visit_at`` is stored
-    as a tz-aware datetime in UTC.
+    brand voice — warm but compact). The time is the salon's own
+    (:func:`apps.tenancy.timezones.salon_zone`): the project runs in UTC,
+    and formatting in its zone told the client to come three hours early.
     """
-    visit_local = timezone.localtime(reminder.visit_at)
+    visit_local = timezone.localtime(reminder.visit_at, salon_zone(reminder.tenant))
     return (
         "Привет! Напоминаю о записи завтра:\n"
         f"{reminder.service_name or '—'} к мастеру "
@@ -128,7 +129,7 @@ def _format_two_hours_text(reminder: BookingReminder) -> str:
     Softer than T-24h — no confirmation ask, just a "see you soon"
     nudge. Matches the legacy mysite copy.
     """
-    visit_local = timezone.localtime(reminder.visit_at)
+    visit_local = timezone.localtime(reminder.visit_at, salon_zone(reminder.tenant))
     return (
         "Через 2 часа жду тебя на приём:\n"
         f"{reminder.service_name or '—'} к мастеру "
@@ -357,6 +358,13 @@ def send_due_reminders() -> dict[str, int]:
         # ``_recheck_booking_state`` docstring + module-level rationale
         # block above the helper для full state-mapping table.
         action, reason = _recheck_booking_state(row)
+        # The state allows it, but do the words still hold? A row held back
+        # while an operator was busy with the person (``_handoff_silenced``)
+        # can come due after the visit: «запись завтра» about yesterday.
+        if action == _ACTION_SEND and not reminder_still_true(
+            kind=row.kind, visit_at=row.visit_at, tenant=row.tenant, now=now
+        ):
+            action, reason = _ACTION_DROP, "words_no_longer_true"
         if action == _ACTION_DEFER:
             # Interim reversible state OR unknown status. Don't touch
             # the row — leave PENDING for next 15-min tick. No CAS, no
@@ -375,6 +383,7 @@ def send_due_reminders() -> dict[str, int]:
             rowcount = BookingReminder.all_tenants.filter(
                 pk=row.pk,
                 status=BookingReminder.Status.PENDING,
+                visit_at=row.visit_at,
             ).update(status=BookingReminder.Status.STALE_DROPPED)
             if rowcount == 0:
                 logger.info(
@@ -466,9 +475,14 @@ def send_due_reminders() -> dict[str, int]:
         # Compare-and-set: only proceed if we are the first to claim
         # this row. .update() returns the affected rowcount; 0 means
         # the WHERE didn't match (another worker beat us).
+        # ``visit_at`` is part of the claim (#1148): a reschedule event may
+        # have moved the row since the batch was read, and the text below is
+        # built from the copy read then — the old time. Such a row is simply
+        # not due any more; its new moment will pick it up.
         rowcount = BookingReminder.all_tenants.filter(
             pk=row.pk,
             status=BookingReminder.Status.PENDING,
+            visit_at=row.visit_at,
         ).update(status=target_status)
         if rowcount == 0:
             logger.info("bookings.dispatch.race_lost pk=%s kind=%s", row.pk, row.kind)
@@ -500,7 +514,9 @@ def send_due_reminders() -> dict[str, int]:
                 exc.status_code,
                 exc.body[:200] if exc.body else "",
             )
-            BookingReminder.all_tenants.filter(pk=row.pk).update(
+            # Only our own claim: a reschedule during the send re-arms the row
+            # for the new date (#1148), and that must outlive this failure.
+            BookingReminder.all_tenants.filter(pk=row.pk, status=target_status).update(
                 status=BookingReminder.Status.FAILED,
             )
             write_audit(
@@ -523,7 +539,9 @@ def send_due_reminders() -> dict[str, int]:
             # SENT_NO_REPLY/SENT with no actual send and nothing in the
             # audit log. FAIL LOUDLY in that case.
             logger.exception("bookings.dispatch.send_unexpected pk=%s", row.pk)
-            BookingReminder.all_tenants.filter(pk=row.pk).update(
+            # Only our own claim: a reschedule during the send re-arms the row
+            # for the new date (#1148), and that must outlive this failure.
+            BookingReminder.all_tenants.filter(pk=row.pk, status=target_status).update(
                 status=BookingReminder.Status.FAILED,
             )
             write_audit(

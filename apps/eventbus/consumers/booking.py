@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
@@ -75,6 +76,7 @@ from apps.booking.master_notify import (
 )
 from apps.booking.models import BookingReminder, RemoteBookingProxy
 from apps.booking.reminder_lookup import reminders_for_appointment
+from apps.booking.reminder_words import reminder_still_true
 from apps.booking.services.attribution import compute_assist_score, compute_billable
 from apps.conversations.models import Conversation
 from apps.eventbus.ingest_rejection import IngestRejection
@@ -427,6 +429,9 @@ def _schedule_reminders(
     bot_user: BotUser,
     appointment_id: UUID,
     start_at: dt.datetime,
+    only_kinds: Collection[str] | None = None,
+    master_name: str = "",
+    service_name: str = "",
 ) -> None:
     """Upsert T-24h and T-2h reminders for an Ayla booking.
 
@@ -442,6 +447,11 @@ def _schedule_reminders(
     is in the future. A late confirmation (or a reminder offset already
     passed) must not insert a PENDING row that the dispatcher would send
     immediately — see #1146.
+
+    ``only_kinds`` / ``master_name`` / ``service_name`` are for
+    :func:`_reschedule_reminders` (#1148), which fills in a kind the visit
+    never had: the rows it does have keep their addressee, and the new one
+    takes the names from them.
     """
     chat_id = getattr(bot_user, "chat_id", "") or ""
     if not chat_id:
@@ -453,6 +463,8 @@ def _schedule_reminders(
 
     now = timezone.now()
     for kind, offset in _REMINDER_OFFSETS:
+        if only_kinds is not None and kind not in only_kinds:
+            continue
         scheduled_at = start_at - offset
         if scheduled_at <= now:
             # #1146: do not create (or resurrect) a reminder whose send
@@ -513,11 +525,10 @@ def _schedule_reminders(
                 # новом ``scheduled_at``. Перенос по событию делает
                 # ``_reschedule_reminders``.
                 "visit_at": start_at,
-                # Names are looked up via the catalog mirror on send. Only on
-                # INSERT (DRF-2586): the dialog writes the same row with the
-                # names snapshot, and an event must not blank it.
-                "master_name": "",
-                "service_name": "",
+                # Only on INSERT (DRF-2586): the dialog writes the same row
+                # with the names snapshot, and an event must not blank it.
+                "master_name": master_name,
+                "service_name": service_name,
             },
         )
 
@@ -545,22 +556,153 @@ def _cancel_reminders(*, appointment_id: UUID) -> None:
 
 def _reschedule_reminders(
     *,
+    tenant: Tenant,
+    bot_user: BotUser | None,
     appointment_id: UUID,
     new_start_at: dt.datetime,
+    mirror_status: str,
+    moved_by_client: bool,
 ) -> None:
-    """Re-peg PENDING reminders to a new ``start_at``. Idempotent.
+    """Point the visit's reminders at a new ``start_at``. Idempotent (#1148).
 
-    Same two-column identity problem as :func:`_cancel_reminders` — see its
-    docstring (DRF-1144).
+    Until #1148 only ``PENDING`` rows moved. A reminder that had already gone
+    out kept its status and its old ``visit_at``, and three readers believed
+    it: nobody was reminded of the new date, the escalation told the manager
+    about the old one, and the after-visit message was picked by the old one.
+
+    What happens to a row is decided by :func:`_status_after_reschedule`; its
+    ``visit_at`` and ``scheduled_at`` follow the visit whatever the status.
+
+    * **The same time is not a move.** A row already about ``new_start_at``
+      is left alone, sent or not. That is the idempotency key: a
+      redelivery, an event that changed only the master, or the event that
+      trails a reschedule made in the dialog (which has armed the rows
+      itself, DRF-2586) must neither repeat a reminder nor close one the
+      person is about to answer.
+    * **Two rows of one kind** — bookings older than DRF-2586 can hold one in
+      each identity column (DRF-1144). One is kept, the dialog's, as
+      ``create_reminders_for_ayla_appointment`` does; the twin is closed so
+      the person is not told twice.
+    * **A kind the visit never had** (booked or confirmed too late for it,
+      #1146) is created once the new date leaves room for it.
+
+    ``mirror_status`` gates arming and creating only: a late event must not
+    revive the reminders of a visit that is cancelled or not yet paid for.
+
+    ``tenant`` scopes the rows: the unique index allows the same appointment
+    id under two tenants.
     """
+    now = timezone.now()
+    armable = _is_reminder_eligible(mirror_status)
+    rows = list(
+        reminders_for_appointment(appointment_id)
+        .filter(tenant=tenant)
+        .select_for_update()
+        .order_by("pk")
+    )
+
+    missing: list[str] = []
     for kind, offset in _REMINDER_OFFSETS:
-        reminders_for_appointment(appointment_id).filter(
-            kind=kind,
-            status=BookingReminder.Status.PENDING,
-        ).update(
-            visit_at=new_start_at,
-            scheduled_at=new_start_at - offset,
+        of_kind = [row for row in rows if row.kind == kind]
+        if not of_kind:
+            missing.append(kind)
+            continue
+        kept = next((row for row in of_kind if row.ayla_appointment_id is None), of_kind[0])
+        for row in of_kind:
+            is_twin = row is not kept
+            unsent_twin = is_twin and row.status == BookingReminder.Status.PENDING
+            if row.visit_at == new_start_at and not unsent_twin:
+                continue
+            status = _status_after_reschedule(
+                row,
+                tenant=tenant,
+                new_start_at=new_start_at,
+                scheduled_at=new_start_at - offset,
+                now=now,
+                is_twin=is_twin,
+                armable=armable,
+                moved_by_client=moved_by_client,
+            )
+            fields: dict[str, Any] = {
+                "status": status,
+                "visit_at": new_start_at,
+                "scheduled_at": new_start_at - offset,
+            }
+            if status == BookingReminder.Status.PENDING:
+                # The answer was about the old time. ``sent_at`` stays: it says
+                # the person has heard from this row, which
+                # :func:`_status_after_reschedule` needs if the visit moves back.
+                fields["replied_at"] = None
+            BookingReminder.all_tenants.filter(pk=row.pk).update(**fields)
+
+    # The visit's other reminder already has an addressee; only a visit with no
+    # reminders at all goes by who opened the bot last.
+    addressee = rows[0].bot_user if rows else bot_user
+    if missing and armable and addressee is not None:
+        named = next((row for row in rows if row.master_name or row.service_name), None)
+        _schedule_reminders(
+            tenant=tenant,
+            bot_user=addressee,
+            appointment_id=appointment_id,
+            start_at=new_start_at,
+            only_kinds=missing,
+            master_name=named.master_name if named else "",
+            service_name=named.service_name if named else "",
         )
+
+
+def _status_after_reschedule(
+    row: BookingReminder,
+    *,
+    tenant: Tenant,
+    new_start_at: dt.datetime,
+    scheduled_at: dt.datetime,
+    now: dt.datetime,
+    is_twin: bool,
+    armable: bool,
+    moved_by_client: bool,
+) -> str:
+    """The status a reminder takes when its visit moves to ``new_start_at``.
+
+    There is still time to remind → ``PENDING``, whatever became of the
+    reminder about the old date.
+
+    The moment to remind has passed:
+
+    * waiting for an answer, or answered → closed. Question and answer were
+      about the old time; left open, the row would have the manager chase the
+      client, or show «подтвердил» against a time nobody confirmed. (Once the
+      row goes out again about a later date, the buttons of both messages act
+      on it — they carry the row's id, not the time. Same as a reschedule made
+      in the dialog.)
+    * never sent (``PENDING``) → still goes out on the next tick, while its
+      words are true (:func:`reminder_still_true`) and the person has not
+      heard from the row yet. Nothing else in MAX tells the client that the
+      salon moved the visit (``notifications/delivery_routes.py`` in the
+      catalog), so dropping it would be silence. A client who moved it
+      themselves knows, and gets no echo — as in the dialog.
+    * anything else is settled and stays as it is.
+    """
+    status = BookingReminder.Status
+    if is_twin:
+        waiting = row.status in (status.PENDING, status.SENT_NO_REPLY)
+        return status.STALE_DROPPED if waiting else row.status
+
+    if scheduled_at > now and (armable or row.status == status.PENDING):
+        return status.PENDING
+
+    if row.status in (status.SENT_NO_REPLY, status.CONFIRMED, status.RESCHEDULE_REQUESTED):
+        return status.STALE_DROPPED
+
+    if row.status == status.PENDING:
+        worth_sending = (
+            not moved_by_client
+            and row.sent_at is None
+            and reminder_still_true(kind=row.kind, visit_at=new_start_at, tenant=tenant, now=now)
+        )
+        return status.PENDING if worth_sending else status.STALE_DROPPED
+
+    return row.status
 
 
 def _touch_conversation_last_booking(
@@ -1302,7 +1444,13 @@ def handle_booking_rescheduled(envelope: IngestEnvelope) -> None:
     if tenant is None:
         return
 
-    proxy = RemoteBookingProxy.all_tenants.filter(appointment_id=appointment_id).first()
+    # Locked like the canonical handler: the mirror's status now decides whether
+    # a reminder may be armed, so a cancellation must not slip in between.
+    proxy = (
+        RemoteBookingProxy.all_tenants.select_for_update()
+        .filter(appointment_id=appointment_id)
+        .first()
+    )
 
     # N-Adv2: tenant guard FIRST, BEFORE the idempotency short-circuit.
     _assert_proxy_tenant(proxy=proxy, expected_tenant=tenant, envelope=envelope)
@@ -1358,12 +1506,19 @@ def handle_booking_rescheduled(envelope: IngestEnvelope) -> None:
         **_applied_event_marks(envelope),
     )
 
-    _reschedule_reminders(appointment_id=appointment_id, new_start_at=new_start_at)
+    bot_user = _resolve_bot_user(user_id=UUID(envelope.require_user_id()), tenant=tenant)
+    _reschedule_reminders(
+        tenant=tenant,
+        bot_user=bot_user,
+        appointment_id=appointment_id,
+        new_start_at=new_start_at,
+        mirror_status=proxy.status,
+        moved_by_client=data.get("rescheduled_by") == "user",
+    )
 
     # Conversation context update (§3.3 step 3) — refresh
     # last_booking_at to the new time so AI references the
     # rescheduled slot.
-    bot_user = _resolve_bot_user(user_id=UUID(envelope.require_user_id()), tenant=tenant)
     if bot_user is not None:
         _touch_conversation_last_booking(
             bot_user=bot_user,
@@ -1785,9 +1940,15 @@ def handle_appointment_rescheduled_canonical(envelope: IngestEnvelope) -> None:
     )
 
     if new_start_at is not None:
-        _reschedule_reminders(appointment_id=canonical.appointment_id, new_start_at=new_start_at)
-
         bot_user = _resolve_bot_user(user_id=UUID(envelope.require_user_id()), tenant=tenant)
+        _reschedule_reminders(
+            tenant=tenant,
+            bot_user=bot_user,
+            appointment_id=canonical.appointment_id,
+            new_start_at=new_start_at,
+            mirror_status=proxy.status,
+            moved_by_client=canonical.actor == "user",
+        )
         if bot_user is not None:
             _touch_conversation_last_booking(
                 bot_user=bot_user,

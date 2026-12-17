@@ -405,13 +405,9 @@ def test_reschedule_updates_pending_reminders(tenant: Tenant, bot_user: BotUser)
     assert reminders.filter(status=BookingReminder.Status.PENDING).count() == 2
 
 
-def test_reschedule_does_not_rearm_sent_reminder(tenant: Tenant, bot_user: BotUser) -> None:
-    """Known issue #1148: a SENT reminder that is rescheduled to the future
-    stays SENT and does not become PENDING for the new visit time.
-
-    For the Controlled Pilot this is an accepted P2 because the dangerous
-    stale-reminder case (old PENDING firing at the old time) is prevented;
-    the client simply won't receive a new reminder for the new date.
+def test_reschedule_rearms_sent_reminder(tenant: Tenant, bot_user: BotUser) -> None:
+    """#1148: a reminder already sent about the old date is armed for the new
+    one, and the kind the visit never had is created — one row per kind.
     """
     proxy = RemoteBookingProxy.all_tenants.create(
         appointment_id=UUID(APPOINTMENT_ID_RESCHEDULE_SENT),
@@ -431,7 +427,7 @@ def test_reschedule_does_not_rearm_sent_reminder(tenant: Tenant, bot_user: BotUs
         status=BookingReminder.Status.SENT,
         scheduled_at=proxy.start_at - dt.timedelta(hours=24),
     )
-    original_scheduled_at = reminder.scheduled_at
+    new_start_at = dt.datetime(2026, 8, 20, 9, 0, tzinfo=dt.timezone.utc)
 
     env = _envelope(
         event_id="01J9DRF915RESCHEDSENT01",
@@ -447,11 +443,12 @@ def test_reschedule_does_not_rearm_sent_reminder(tenant: Tenant, bot_user: BotUs
     handle_booking_rescheduled(env)
 
     reminder.refresh_from_db()
-    assert reminder.status == BookingReminder.Status.SENT
-    assert reminder.scheduled_at == original_scheduled_at
+    assert reminder.status == BookingReminder.Status.PENDING
+    assert reminder.visit_at == new_start_at
+    assert reminder.scheduled_at == new_start_at - dt.timedelta(hours=24)
 
-    # No duplicate row was created for the new date.
-    assert _reminders_for(APPOINTMENT_ID_RESCHEDULE_SENT).count() == 1
+    kinds = _reminders_for(APPOINTMENT_ID_RESCHEDULE_SENT).values_list("kind", flat=True)
+    assert sorted(kinds) == [BookingReminder.Kind.DAY_BEFORE, BookingReminder.Kind.TWO_HOURS]
 
 
 # ── 8. worker safety: no real outbound send ──────────────────────────────────

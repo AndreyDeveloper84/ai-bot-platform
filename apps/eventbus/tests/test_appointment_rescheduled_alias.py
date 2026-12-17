@@ -29,6 +29,7 @@ from uuid import UUID
 
 import pytest
 from django.db import connection
+from freezegun import freeze_time
 
 from apps.booking.models import BookingReminder, RemoteBookingProxy
 from apps.conversations.models import Conversation
@@ -672,6 +673,8 @@ class TestVersionAwareOrdering:
 
 
 class TestDualDeliveryAndReplay:
+    # Before the visit: the reminders of a past one are closed, not kept (#1148).
+    @freeze_time("2026-05-20T10:00:00Z")
     def test_canonical_and_legacy_dual_delivery_no_duplicate_reminders(
         self, tenant: Tenant, bot_user_linked: BotUser
     ) -> None:
