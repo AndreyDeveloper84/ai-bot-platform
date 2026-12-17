@@ -466,9 +466,14 @@ def send_due_reminders() -> dict[str, int]:
         # Compare-and-set: only proceed if we are the first to claim
         # this row. .update() returns the affected rowcount; 0 means
         # the WHERE didn't match (another worker beat us).
+        # ``visit_at`` is part of the claim (#1148): a reschedule event may
+        # have moved the row since the batch was read, and the text below is
+        # built from the copy read then — the old time. Such a row is simply
+        # not due any more; its new moment will pick it up.
         rowcount = BookingReminder.all_tenants.filter(
             pk=row.pk,
             status=BookingReminder.Status.PENDING,
+            visit_at=row.visit_at,
         ).update(status=target_status)
         if rowcount == 0:
             logger.info("bookings.dispatch.race_lost pk=%s kind=%s", row.pk, row.kind)
@@ -500,7 +505,9 @@ def send_due_reminders() -> dict[str, int]:
                 exc.status_code,
                 exc.body[:200] if exc.body else "",
             )
-            BookingReminder.all_tenants.filter(pk=row.pk).update(
+            # Only our own claim: a reschedule during the send re-arms the row
+            # for the new date (#1148), and that must outlive this failure.
+            BookingReminder.all_tenants.filter(pk=row.pk, status=target_status).update(
                 status=BookingReminder.Status.FAILED,
             )
             write_audit(
@@ -523,7 +530,9 @@ def send_due_reminders() -> dict[str, int]:
             # SENT_NO_REPLY/SENT with no actual send and nothing in the
             # audit log. FAIL LOUDLY in that case.
             logger.exception("bookings.dispatch.send_unexpected pk=%s", row.pk)
-            BookingReminder.all_tenants.filter(pk=row.pk).update(
+            # Only our own claim: a reschedule during the send re-arms the row
+            # for the new date (#1148), and that must outlive this failure.
+            BookingReminder.all_tenants.filter(pk=row.pk, status=target_status).update(
                 status=BookingReminder.Status.FAILED,
             )
             write_audit(
