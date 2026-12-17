@@ -55,6 +55,7 @@ from apps.booking.models import BookingReminder
 from apps.booking.reminder_lookup import appointment_ref
 from apps.channels.max.outbound import MaxAPIError, send_message
 from apps.bookings.keyboards import day_before_keyboard
+from apps.tenancy.timezones import salon_zone
 
 # Кто закрыл визит — один предикат и одно имя системного закрывающего
 # на весь контур (решение владельца 30.08).
@@ -106,12 +107,11 @@ def _format_day_before_text(reminder: BookingReminder) -> str:
     """Render the T-24h reminder body.
 
     Voice mirrors :mod:`apps.skills.booking.prompts` (Russian, salon
-    brand voice — warm but compact). The ``visit_at`` is formatted in
-    the project's configured timezone (Moscow per settings); the
-    auto-tz cast happens at format time because ``visit_at`` is stored
-    as a tz-aware datetime in UTC.
+    brand voice — warm but compact). The time is the salon's own
+    (:func:`apps.tenancy.timezones.salon_zone`): the project runs in UTC,
+    and formatting in its zone told the client to come three hours early.
     """
-    visit_local = timezone.localtime(reminder.visit_at)
+    visit_local = timezone.localtime(reminder.visit_at, salon_zone(reminder.tenant))
     return (
         "Привет! Напоминаю о записи завтра:\n"
         f"{reminder.service_name or '—'} к мастеру "
@@ -128,7 +128,7 @@ def _format_two_hours_text(reminder: BookingReminder) -> str:
     Softer than T-24h — no confirmation ask, just a "see you soon"
     nudge. Matches the legacy mysite copy.
     """
-    visit_local = timezone.localtime(reminder.visit_at)
+    visit_local = timezone.localtime(reminder.visit_at, salon_zone(reminder.tenant))
     return (
         "Через 2 часа жду тебя на приём:\n"
         f"{reminder.service_name or '—'} к мастеру "

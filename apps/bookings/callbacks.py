@@ -86,6 +86,7 @@ from apps.skills.menu.matching import (
     pilot_ux_enabled,
 )
 from apps.skills.registry import register
+from apps.tenancy.timezones import salon_zone
 
 if TYPE_CHECKING:
     from apps.conversations.models import Conversation
@@ -861,9 +862,9 @@ def _reschedule_reason(reminder: BookingReminder) -> str:
     The phone is deliberately absent: an operator opens the person's card for
     that, and DRF-1039 keeps the client's number off the staff surfaces.
     """
-    visit = timezone.localtime(reminder.visit_at).strftime("%d.%m %H:%M")
+    visit = timezone.localtime(reminder.visit_at, salon_zone(reminder.tenant))
     return (
-        f"[перенос записи] запись {appointment_ref(reminder)}, визит {visit}, "
+        f"[перенос записи] запись {appointment_ref(reminder)}, визит {visit:%d.%m %H:%M}, "
         f"услуга {reminder.service_name}, мастер {reminder.master_name} "
         f"(напоминание {reminder.pk})"
     )

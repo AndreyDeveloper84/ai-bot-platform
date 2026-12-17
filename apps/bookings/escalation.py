@@ -94,6 +94,7 @@ from apps.audit.services import write_audit
 from apps.booking.models import BookingReminder
 from apps.booking.reminder_lookup import appointment_ref
 from apps.channels.max.staff_outbound import MANAGER, send_to_staff
+from apps.tenancy.timezones import salon_zone
 
 # E0 #6 — send-time booking-state recheck. The same helper governs
 # the T-24h / T-2h dispatch loop in `tasks.py`; reusing it here keeps
@@ -148,7 +149,7 @@ def _format_escalation_text(reminder: BookingReminder) -> str:
     """
     from apps.channels.max.salon_links import salon_day_link
 
-    visit_local = timezone.localtime(reminder.visit_at)
+    visit_local = timezone.localtime(reminder.visit_at, salon_zone(reminder.tenant))
     bu = reminder.bot_user
     client_name = (bu.client_name if bu else "") or "—"
     if reminder.booking_request_id is not None:
