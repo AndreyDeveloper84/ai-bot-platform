@@ -53,6 +53,7 @@ from django.utils import timezone
 from apps.audit.services import write_audit
 from apps.booking.models import BookingReminder
 from apps.booking.reminder_lookup import appointment_ref
+from apps.booking.reminder_words import reminder_still_true
 from apps.channels.max.outbound import MaxAPIError, send_message
 from apps.bookings.keyboards import day_before_keyboard
 from apps.tenancy.timezones import salon_zone
@@ -357,6 +358,13 @@ def send_due_reminders() -> dict[str, int]:
         # ``_recheck_booking_state`` docstring + module-level rationale
         # block above the helper для full state-mapping table.
         action, reason = _recheck_booking_state(row)
+        # The state allows it, but do the words still hold? A row held back
+        # while an operator was busy with the person (``_handoff_silenced``)
+        # can come due after the visit: «запись завтра» about yesterday.
+        if action == _ACTION_SEND and not reminder_still_true(
+            kind=row.kind, visit_at=row.visit_at, tenant=row.tenant, now=now
+        ):
+            action, reason = _ACTION_DROP, "words_no_longer_true"
         if action == _ACTION_DEFER:
             # Interim reversible state OR unknown status. Don't touch
             # the row — leave PENDING for next 15-min tick. No CAS, no
@@ -375,6 +383,7 @@ def send_due_reminders() -> dict[str, int]:
             rowcount = BookingReminder.all_tenants.filter(
                 pk=row.pk,
                 status=BookingReminder.Status.PENDING,
+                visit_at=row.visit_at,
             ).update(status=BookingReminder.Status.STALE_DROPPED)
             if rowcount == 0:
                 logger.info(

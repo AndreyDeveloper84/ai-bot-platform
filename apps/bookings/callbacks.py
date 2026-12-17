@@ -23,14 +23,18 @@ This is the same pattern used by ``cb:food:*`` (P1 / P5) and
 
 ### Idempotency
 
-The handler verifies ``status == SENT_NO_REPLY`` BEFORE writing the
-new status. A double-click on the same button (network jitter, user
-re-tapping during a "loading" lag) hits the second handler call with
-``status != SENT_NO_REPLY`` and short-circuits with a polite "уже
-обработано" reply. This makes the click idempotent even though the
-status transitions are not technically atomic compare-and-set (we use
-``filter(pk=, status=SENT_NO_REPLY).update(status=...)`` for the
-write, same atomic-CAS pattern as :mod:`apps.bookings.tasks`).
+The handler verifies that the reminder still awaits this answer
+(:func:`_awaits`) BEFORE writing the new status. A double-click on the
+same button (network jitter, user re-tapping during a "loading" lag)
+hits the second handler call with the status already moved on and
+short-circuits with a polite "уже обработано" reply. This makes the
+click idempotent even though the status transitions are not technically
+atomic compare-and-set (we filter the ``update`` by the status we
+expect, same atomic-CAS pattern as :mod:`apps.bookings.tasks`).
+
+"Confirm" is awaited only in ``SENT_NO_REPLY``; "cancel" and
+"reschedule" are about the booking, so they also work under a message
+whose visit has since moved (GH #1148).
 
 ### Authorisation
 
@@ -53,6 +57,7 @@ from django.utils import timezone
 from apps.audit.services import write_audit
 from apps.booking.models import BookingReminder, PendingBookingAction
 from apps.booking.reminder_lookup import appointment_ref, ayla_appointment_id_of
+from apps.bookings.recheck import _ACTION_DROP, _recheck_booking_state
 from apps.channels.max.staff_outbound import MANAGER, send_to_staff
 from apps.bookings.keyboards import (
     CALLBACK_BOOK_CANCEL_PREFIX,
@@ -512,7 +517,7 @@ class BookingReminderCallbackSkill:
                 reply_text=REPLY_FORBIDDEN, action_data=_my_bookings_and_menu_keyboard()
             )
 
-        if reminder.status != BookingReminder.Status.SENT_NO_REPLY:
+        if not _awaits(action, reminder):
             # Idempotent replay — user re-clicked after the first
             # click already transitioned the row. Log + polite reply,
             # no state mutation, no second YClients API call.
@@ -659,7 +664,7 @@ class BookingReminderCallbackSkill:
 
         rowcount = BookingReminder.all_tenants.filter(
             pk=reminder.pk,
-            status=BookingReminder.Status.SENT_NO_REPLY,
+            status__in=_BOOKING_ACTION_STATUSES,
         ).update(
             status=BookingReminder.Status.CANCELLED,
             replied_at=timezone.now(),
@@ -701,7 +706,7 @@ class BookingReminderCallbackSkill:
         now = timezone.now()
         rowcount = BookingReminder.all_tenants.filter(
             pk=reminder.pk,
-            status=BookingReminder.Status.SENT_NO_REPLY,
+            status__in=_BOOKING_ACTION_STATUSES,
         ).update(
             status=BookingReminder.Status.CANCELLED,
             replied_at=now,
@@ -779,7 +784,7 @@ class BookingReminderCallbackSkill:
         The conditional UPDATE is what makes a second press a replay — and it
         only works as a lock from INSIDE the transaction: a concurrent press
         blocks on the row until this one commits, then re-evaluates
-        ``status=SENT_NO_REPLY`` and gets zero rows. Wrapping both also means a
+        the status and gets zero rows. Wrapping both also means a
         failed handover leaves the reminder untouched, so the person can press
         again — instead of a row marked «requested» with nobody holding it.
         The cost of that honesty: a failure raises, and a raising callback
@@ -798,7 +803,7 @@ class BookingReminderCallbackSkill:
         with transaction.atomic():
             rowcount = BookingReminder.all_tenants.filter(
                 pk=reminder.pk,
-                status=BookingReminder.Status.SENT_NO_REPLY,
+                status__in=_BOOKING_ACTION_STATUSES,
             ).update(
                 status=BookingReminder.Status.RESCHEDULE_REQUESTED,
                 replied_at=now,
@@ -854,6 +859,31 @@ class BookingReminderCallbackSkill:
                 "claims_done_evidence": f"{CLAIM_EVIDENCE_ADMIN_TASK}:{task.pk}",
             },
         )
+
+
+#: Строки, под чьим сообщением «Отменить» и «Перенести» ещё значат то, что
+#: написано (GH #1148). Обе кнопки — про запись, а не про время: визит
+#: перенесли, строка перевзведена (``PENDING``) или закрыта (``STALE_DROPPED``),
+#: а сообщение с кнопками у человека осталось. Ответ «уже обработана» при живой
+#: записи он прочёл бы как «отменена» — и не пришёл бы.
+_BOOKING_ACTION_STATUSES = (
+    BookingReminder.Status.SENT_NO_REPLY,
+    BookingReminder.Status.PENDING,
+    BookingReminder.Status.STALE_DROPPED,
+)
+
+
+def _awaits(action: str, reminder: BookingReminder) -> bool:
+    """Ждёт ли напоминание этого нажатия, или оно уже отработало.
+
+    «Подтвердить» — про время в сообщении, поэтому только пока строка ждёт
+    ответа именно о нём. Отмена и перенос — пока жива сама запись.
+    """
+    if reminder.status == BookingReminder.Status.SENT_NO_REPLY:
+        return True
+    if action == "confirm" or reminder.status not in _BOOKING_ACTION_STATUSES:
+        return False
+    return _recheck_booking_state(reminder)[0] != _ACTION_DROP
 
 
 def _reschedule_reason(reminder: BookingReminder) -> str:

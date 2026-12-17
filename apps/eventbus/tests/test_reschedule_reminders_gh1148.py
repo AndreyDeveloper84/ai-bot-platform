@@ -22,11 +22,17 @@ import pytest
 from freezegun import freeze_time
 
 from apps.booking.models import BookingReminder, RemoteBookingProxy
+from apps.bookings.callbacks import (
+    REPLY_ALREADY_HANDLED,
+    REPLY_CANCELLED,
+    BookingReminderCallbackSkill,
+)
 from apps.bookings.escalation import _stale_rows
 from apps.bookings.followups import _eligible_reminders
 from apps.bookings.recheck import _recheck_booking_state
 from apps.bookings.tasks import send_due_reminders
 from apps.channels.max.outbound import MaxAPIError
+from apps.conversations.models import Conversation
 from apps.eventbus.consumers.booking import (
     handle_appointment_rescheduled_canonical,
     handle_booking_confirmed,
@@ -34,6 +40,8 @@ from apps.eventbus.consumers.booking import (
 )
 from apps.eventbus.ingest_envelope import IngestEnvelope
 from apps.identity.models import BotUser
+from apps.skills.base import SkillContext
+from apps.tenancy.context import tenant_scope
 from apps.tenancy.models import Tenant
 
 pytestmark = pytest.mark.django_db
@@ -52,7 +60,10 @@ OLD = dt.datetime(2026, 5, 21, 9, 0, tzinfo=dt.timezone.utc)
 #: Новое время: через неделю — оба срока впереди.
 FAR = dt.datetime(2026, 5, 28, 9, 0, tzinfo=dt.timezone.utc)
 
-OFFSETS = {Kind.DAY_BEFORE: dt.timedelta(hours=24), Kind.TWO_HOURS: dt.timedelta(hours=2)}
+OFFSETS: dict[str, dt.timedelta] = {
+    Kind.DAY_BEFORE: dt.timedelta(hours=24),
+    Kind.TWO_HOURS: dt.timedelta(hours=2),
+}
 
 
 @pytest.fixture(autouse=True)
@@ -105,7 +116,7 @@ class _Moves:
         self.contract = contract
         self.n = 0
 
-    def __call__(self, new_start: dt.datetime) -> None:
+    def __call__(self, new_start: dt.datetime, *, by: str = "admin") -> None:
         self.n += 1
         if self.contract == "canonical":
             name, handler = "appointment.rescheduled", handle_appointment_rescheduled_canonical
@@ -114,7 +125,7 @@ class _Moves:
                 "previous_version": self.n,
                 "revision_id": f"rev-{self.n}",
                 "changed_fields": ["starts_at"],
-                "actor": "admin",
+                "actor": by,
                 "starts_at": new_start.isoformat(),
             }
         else:
@@ -122,7 +133,7 @@ class _Moves:
             data = {
                 "old_start_at": OLD.isoformat(),
                 "new_start_at": new_start.isoformat(),
-                "rescheduled_by": "admin",
+                "rescheduled_by": by,
             }
         handler(_envelope(name, f"evt-{self.contract}-{self.n}", data))
 
@@ -143,7 +154,7 @@ def _envelope(name: str, event_id: str, data: dict[str, Any]) -> IngestEnvelope:
 
 
 @pytest.fixture(params=["canonical", "legacy"])
-def move(request, proxy: RemoteBookingProxy) -> Callable[[dt.datetime], None]:
+def move(request, proxy: RemoteBookingProxy) -> Callable[..., None]:
     return _Moves(request.param)
 
 
@@ -267,9 +278,13 @@ def test_creating_the_missing_row_leaves_the_existing_one_addressed_as_it_was(
 
     move(FAR)
 
-    two.refresh_from_db()
-    assert (two.bot_user_id, two.chat_id) == (bot_user.pk, bot_user.chat_id)
-    assert other.pk != bot_user.pk
+    # И новая строка — туда же, куда прежняя: пара не расходится по аккаунтам.
+    addressees = [(r.kind, r.bot_user_id, r.chat_id) for r in _all()]
+    assert addressees == [
+        (Kind.DAY_BEFORE, bot_user.pk, bot_user.chat_id),
+        (Kind.TWO_HOURS, bot_user.pk, bot_user.chat_id),
+    ]
+    assert other.pk != bot_user.pk and two.pk
 
 
 # ─── то же время визита: строку не трогаем ─────────────────────────────────
@@ -300,13 +315,27 @@ def test_an_event_that_did_not_move_the_visit_changes_nothing(move, bot_user) ->
     assert row.replied_at == NOW
 
 
+def test_an_armed_reminder_waiting_for_its_tick_survives_a_second_event(move, bot_user) -> None:
+    """Срок настал, тик ещё не был, а событие о том же времени пришло снова."""
+    row = _reminder(bot_user, Kind.DAY_BEFORE, Status.SENT_NO_REPLY)
+    move(FAR)
+
+    with freeze_time(FAR - dt.timedelta(hours=23, minutes=55)):
+        move(FAR)
+
+    assert _state(row) == (Status.PENDING, FAR, FAR - dt.timedelta(hours=24))
+
+
 # ─── срок напоминания уже прошёл, визит впереди ────────────────────────────
 
 
-def test_moved_closer_the_unanswered_reminder_is_closed(move, bot_user) -> None:
-    """Кнопка под сообщением о старом времени не должна подтвердить новое."""
+@pytest.mark.parametrize(
+    "status", [Status.SENT_NO_REPLY, Status.CONFIRMED, Status.RESCHEDULE_REQUESTED], ids=str
+)
+def test_moved_closer_the_question_about_the_old_time_is_closed(move, bot_user, status) -> None:
+    """Вопрос и ответ были о старом времени — к новому они не относятся."""
     closer = NOW + dt.timedelta(hours=20)
-    day = _reminder(bot_user, Kind.DAY_BEFORE, Status.SENT_NO_REPLY)
+    day = _reminder(bot_user, Kind.DAY_BEFORE, status)
     two = _reminder(bot_user, Kind.TWO_HOURS, Status.PENDING)
 
     move(closer)
@@ -323,6 +352,18 @@ def test_moved_to_tomorrow_an_unsent_day_before_still_goes_out(move, bot_user) -
     move(tomorrow)
 
     assert _state(row) == (Status.PENDING, tomorrow, tomorrow - dt.timedelta(hours=24))
+
+
+def test_a_client_who_moved_the_visit_is_not_told_about_it(move, bot_user) -> None:
+    """Перенёс сам в Mini App — «запись завтра» через четверть часа ему ни к чему."""
+    tomorrow = NOW + dt.timedelta(hours=20)
+    day = _reminder(bot_user, Kind.DAY_BEFORE, Status.PENDING, visit_at=FAR)
+    two = _reminder(bot_user, Kind.TWO_HOURS, Status.PENDING, visit_at=FAR)
+
+    move(tomorrow, by="user")
+
+    assert _state(day)[:2] == (Status.STALE_DROPPED, tomorrow)
+    assert _state(two) == (Status.PENDING, tomorrow, tomorrow - dt.timedelta(hours=2))
 
 
 def test_moved_to_today_the_day_before_is_not_sent(move, bot_user) -> None:
@@ -436,6 +477,79 @@ def test_another_salons_row_with_the_same_id_is_untouched(move, bot_user) -> Non
 
     assert _state(mine)[:2] == (Status.PENDING, FAR)
     assert _state(theirs) == (Status.SENT_NO_REPLY, OLD, OLD - dt.timedelta(hours=24))
+
+
+# ─── кнопки под сообщением о старом времени ────────────────────────────────
+
+
+def _tap(bot_user: BotUser, row: BookingReminder, action: str) -> str:
+    conversation, _ = Conversation.all_tenants.get_or_create(
+        tenant=bot_user.tenant, bot_user=bot_user
+    )
+    with tenant_scope(bot_user.tenant):
+        result = BookingReminderCallbackSkill().handle(
+            SkillContext(
+                bot_user=bot_user,
+                conversation=conversation,
+                message_text=f"cb:rem:{action}:{row.pk}",
+                has_attachments=False,
+            )
+        )
+    return result.reply_text
+
+
+@pytest.mark.parametrize("new_start", [FAR, NOW + dt.timedelta(hours=20)], ids=["later", "sooner"])
+def test_cancel_under_the_old_message_still_cancels(move, bot_user, new_start) -> None:
+    """«Уже обработана» при живой записи человек прочёл бы как «отменена»."""
+    row = _reminder(bot_user, Kind.DAY_BEFORE, Status.SENT_NO_REPLY)
+    move(new_start)
+
+    with patch("apps.booking.services.records.cancel_booking", return_value="ok") as cancel:
+        first = _tap(bot_user, row, "cancel")
+        second = _tap(bot_user, row, "cancel")
+
+    assert cancel.call_count == 1
+    assert (first, second) == (REPLY_CANCELLED, REPLY_ALREADY_HANDLED)
+    assert _state(row)[0] == Status.CANCELLED
+
+
+def test_confirm_under_the_old_message_does_not_confirm_the_new_time(move, bot_user) -> None:
+    row = _reminder(bot_user, Kind.DAY_BEFORE, Status.SENT_NO_REPLY)
+    move(FAR)
+
+    assert _tap(bot_user, row, "confirm") == REPLY_ALREADY_HANDLED
+    assert _state(row)[0] == Status.PENDING
+
+
+def test_cancel_under_a_message_about_a_dead_visit_says_so(move, bot_user, proxy) -> None:
+    row = _reminder(bot_user, Kind.DAY_BEFORE, Status.SENT_NO_REPLY)
+    move(FAR)
+    RemoteBookingProxy.all_tenants.update(status=RemoteBookingProxy.Status.CANCELLED)
+
+    with patch("apps.booking.services.records.cancel_booking") as cancel:
+        assert _tap(bot_user, row, "cancel") == REPLY_ALREADY_HANDLED
+
+    assert cancel.call_count == 0
+
+
+# ─── слова верны и в момент отправки ───────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("kind", "late_by"),
+    [(Kind.DAY_BEFORE, dt.timedelta(hours=18)), (Kind.TWO_HOURS, dt.timedelta(hours=3))],
+    ids=["tomorrow-is-today", "visit-has-passed"],
+)
+def test_a_reminder_held_back_too_long_is_not_sent(bot_user, proxy, kind, late_by) -> None:
+    """Строку придержали, пока человеком занимался оператор, а визит подошёл."""
+    row = _reminder(bot_user, kind, Status.PENDING, visit_at=FAR)
+
+    with patch("apps.bookings.tasks.send_message") as send:
+        with freeze_time(row.scheduled_at + late_by):
+            result = send_due_reminders()
+
+    assert (send.call_count, result["stale"]) == (0, 1)
+    assert _state(row)[0] == Status.STALE_DROPPED
 
 
 # ─── отправщик и перенос одновременно ──────────────────────────────────────

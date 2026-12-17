@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import pytest
 from django.utils import timezone
+from freezegun import freeze_time
 
 from apps.booking.models import BookingReminder
 from apps.bookings.tasks import FAILED_WINDOW_DAYS, send_due_reminders
@@ -26,6 +27,15 @@ from apps.identity.models import BotUser
 from apps.tenancy.models import Tenant
 
 pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture(autouse=True)
+def _midday():
+    """Полдень: рядом с полуночью визит «через сутки без минуты» — ещё сегодня,
+    и напоминание «завтра» о нём не уходит (GH #1148)."""
+    with freeze_time("2026-05-20T10:00:00Z", tick=True):
+        yield
+
 
 PAGE = "apps.observability.alerting.page"
 

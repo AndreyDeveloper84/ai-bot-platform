@@ -76,6 +76,7 @@ from apps.booking.master_notify import (
 )
 from apps.booking.models import BookingReminder, RemoteBookingProxy
 from apps.booking.reminder_lookup import reminders_for_appointment
+from apps.booking.reminder_words import reminder_still_true
 from apps.booking.services.attribution import compute_assist_score, compute_billable
 from apps.conversations.models import Conversation
 from apps.eventbus.ingest_rejection import IngestRejection
@@ -92,7 +93,6 @@ from apps.eventbus.services import (
 )
 from apps.identity.models import BotUser
 from apps.tenancy.models import Tenant
-from apps.tenancy.timezones import salon_zone
 
 
 logger = logging.getLogger(__name__)
@@ -561,6 +561,7 @@ def _reschedule_reminders(
     appointment_id: UUID,
     new_start_at: dt.datetime,
     mirror_status: str,
+    moved_by_client: bool,
 ) -> None:
     """Point the visit's reminders at a new ``start_at``. Idempotent (#1148).
 
@@ -572,8 +573,8 @@ def _reschedule_reminders(
     What happens to a row is decided by :func:`_status_after_reschedule`; its
     ``visit_at`` and ``scheduled_at`` follow the visit whatever the status.
 
-    * **The same time is not a move.** A settled row already about
-      ``new_start_at`` is left alone. That is the idempotency key: a
+    * **The same time is not a move.** A row already about ``new_start_at``
+      is left alone, sent or not. That is the idempotency key: a
       redelivery, an event that changed only the master, or the event that
       trails a reschedule made in the dialog (which has armed the rows
       itself, DRF-2586) must neither repeat a reminder nor close one the
@@ -608,7 +609,9 @@ def _reschedule_reminders(
             continue
         kept = next((row for row in of_kind if row.ayla_appointment_id is None), of_kind[0])
         for row in of_kind:
-            if row.status != BookingReminder.Status.PENDING and row.visit_at == new_start_at:
+            is_twin = row is not kept
+            unsent_twin = is_twin and row.status == BookingReminder.Status.PENDING
+            if row.visit_at == new_start_at and not unsent_twin:
                 continue
             status = _status_after_reschedule(
                 row,
@@ -616,8 +619,9 @@ def _reschedule_reminders(
                 new_start_at=new_start_at,
                 scheduled_at=new_start_at - offset,
                 now=now,
-                is_twin=row is not kept,
+                is_twin=is_twin,
                 armable=armable,
+                moved_by_client=moved_by_client,
             )
             fields: dict[str, Any] = {
                 "status": status,
@@ -631,11 +635,14 @@ def _reschedule_reminders(
                 fields["replied_at"] = None
             BookingReminder.all_tenants.filter(pk=row.pk).update(**fields)
 
-    if missing and armable and bot_user is not None:
+    # The visit's other reminder already has an addressee; only a visit with no
+    # reminders at all goes by who opened the bot last.
+    addressee = rows[0].bot_user if rows else bot_user
+    if missing and armable and addressee is not None:
         named = next((row for row in rows if row.master_name or row.service_name), None)
         _schedule_reminders(
             tenant=tenant,
-            bot_user=bot_user,
+            bot_user=addressee,
             appointment_id=appointment_id,
             start_at=new_start_at,
             only_kinds=missing,
@@ -653,6 +660,7 @@ def _status_after_reschedule(
     now: dt.datetime,
     is_twin: bool,
     armable: bool,
+    moved_by_client: bool,
 ) -> str:
     """The status a reminder takes when its visit moves to ``new_start_at``.
 
@@ -661,14 +669,18 @@ def _status_after_reschedule(
 
     The moment to remind has passed:
 
-    * waiting for an answer (``SENT_NO_REPLY``) → closed. Its button sits under
-      a message naming the old time and must not confirm the new one.
-    * never sent (``PENDING``) → still goes out on the next tick, but only
-      while its words stay true. Nothing else in MAX tells the client that the
+    * waiting for an answer, or answered → closed. Question and answer were
+      about the old time; left open, the row would have the manager chase the
+      client, or show «подтвердил» against a time nobody confirmed. (Once the
+      row goes out again about a later date, the buttons of both messages act
+      on it — they carry the row's id, not the time. Same as a reschedule made
+      in the dialog.)
+    * never sent (``PENDING``) → still goes out on the next tick, while its
+      words are true (:func:`reminder_still_true`) and the person has not
+      heard from the row yet. Nothing else in MAX tells the client that the
       salon moved the visit (``notifications/delivery_routes.py`` in the
-      catalog), so dropping it would be silence. «Напоминаю о записи завтра»
-      is true of tomorrow only; a row the person has already heard from would
-      repeat itself; a visit in the past needs no reminder.
+      catalog), so dropping it would be silence. A client who moved it
+      themselves knows, and gets no echo — as in the dialog.
     * anything else is settled and stays as it is.
     """
     status = BookingReminder.Status
@@ -679,21 +691,16 @@ def _status_after_reschedule(
     if scheduled_at > now and (armable or row.status == status.PENDING):
         return status.PENDING
 
-    if row.status == status.SENT_NO_REPLY:
+    if row.status in (status.SENT_NO_REPLY, status.CONFIRMED, status.RESCHEDULE_REQUESTED):
         return status.STALE_DROPPED
 
     if row.status == status.PENDING:
-        zone = salon_zone(tenant)
-        tomorrow = timezone.localdate(now, zone) + timedelta(days=1)
-        still_true = (
-            new_start_at > now
+        worth_sending = (
+            not moved_by_client
             and row.sent_at is None
-            and (
-                row.kind != BookingReminder.Kind.DAY_BEFORE
-                or timezone.localdate(new_start_at, zone) == tomorrow
-            )
+            and reminder_still_true(kind=row.kind, visit_at=new_start_at, tenant=tenant, now=now)
         )
-        return status.PENDING if still_true else status.STALE_DROPPED
+        return status.PENDING if worth_sending else status.STALE_DROPPED
 
     return row.status
 
@@ -1506,6 +1513,7 @@ def handle_booking_rescheduled(envelope: IngestEnvelope) -> None:
         appointment_id=appointment_id,
         new_start_at=new_start_at,
         mirror_status=proxy.status,
+        moved_by_client=data.get("rescheduled_by") == "user",
     )
 
     # Conversation context update (§3.3 step 3) — refresh
@@ -1939,6 +1947,7 @@ def handle_appointment_rescheduled_canonical(envelope: IngestEnvelope) -> None:
             appointment_id=canonical.appointment_id,
             new_start_at=new_start_at,
             mirror_status=proxy.status,
+            moved_by_client=canonical.actor == "user",
         )
         if bot_user is not None:
             _touch_conversation_last_booking(
