@@ -208,18 +208,43 @@ def resolve_master(*, tenant: Tenant, specialist_id: UUID | None) -> CatalogMast
         )
 
 
-def resolve_service_name(*, tenant: Tenant, service_id: UUID | None) -> str:
-    """Display name for the booked service, or ``—`` when unmirrored."""
-
+def _service_name_or_blank(*, tenant: Tenant, service_id: UUID | None) -> str:
     if service_id is None:
-        return _UNKNOWN
+        return ""
     with tenant_scope(tenant):
         row = (
             CatalogService.objects.filter(tenant=tenant, ayla_service_id=service_id)
             .only("name")
             .first()
         )
-    return (row.name if row else "").strip() or _UNKNOWN
+    return (row.name if row else "").strip()
+
+
+def resolve_service_name(*, tenant: Tenant, service_id: UUID | None) -> str:
+    """Display name for the booked service, or ``—`` when unmirrored."""
+
+    return _service_name_or_blank(tenant=tenant, service_id=service_id) or _UNKNOWN
+
+
+def resolve_visit_names(
+    *, tenant: Tenant, specialist_id: UUID | None, service_id: UUID | None
+) -> tuple[str, str]:
+    """``(master, service)`` as the catalogue mirror names them.
+
+    What the mirror does not know comes back as ``""``, not ``—``: the dash
+    belongs to whoever prints the text, and the caller has to tell «nobody
+    knows» from a name. An id that is ``None`` is not looked up.
+
+    The master is matched by :func:`resolve_master` — one rule for which row
+    an id means, so a reminder names the same master as «вы записаны» and
+    the salon's «новая запись».
+    """
+
+    master = resolve_master(tenant=tenant, specialist_id=specialist_id)
+    return (
+        (getattr(master, "name", "") or "").strip(),
+        _service_name_or_blank(tenant=tenant, service_id=service_id),
+    )
 
 
 def resolve_specialist_user_id(master: CatalogMaster | None) -> str:
