@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -27,6 +27,7 @@ import pytest
 from apps.integrations.ayla import booking_client as bc
 from apps.tenancy.context import tenant_scope
 from apps.tenancy.models import Tenant
+from apps.tenancy.timezones import salon_today
 
 
 @pytest.fixture(autouse=True)
@@ -453,7 +454,8 @@ class TestReadRoundTrip:
         assert out[0].datetime == "2026-06-10T14:00:00+03:00"
 
     def test_get_available_dates_fans_out_over_window(self) -> None:
-        today = date.today()
+        # GH #2490: веер идёт от дня салона; вне области салона — запасной пояс.
+        today = salon_today(None)
         free = {today.isoformat(), (today + timedelta(days=2)).isoformat()}
         calls: list[str] = []
 

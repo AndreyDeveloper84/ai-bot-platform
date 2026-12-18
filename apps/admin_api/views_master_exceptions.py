@@ -63,7 +63,6 @@ from typing import Any
 
 from django.conf import settings
 from django.http import HttpRequest, HttpResponse, JsonResponse
-from django.utils import timezone
 from django.views.decorators.http import require_http_methods
 
 from apps.catalog.specialist_ref import CatalogSpecialistUnresolved, catalog_specialist_id
@@ -71,7 +70,7 @@ from apps.admin_api.auth import require_admin_or_reception_read
 from apps.admin_api.services.salon_write_access import schedule_writable
 from apps.admin_api.services.wire_lists import UNREADABLE, read_rows
 from apps.catalog.models import CatalogMaster
-from apps.tenancy.timezones import salon_zone
+from apps.tenancy.timezones import salon_today, salon_zone
 from apps.integrations.ayla.salon_client import (
     SalonAPIError,
     SalonForbidden,
@@ -216,7 +215,8 @@ def _parse_range(request: HttpRequest) -> tuple[date_cls, date_cls] | JsonRespon
     if from_date is None and request.GET.get("from"):
         return _error("bad_request", "'from' must be YYYY-MM-DD", 400)
     if from_date is None:
-        from_date = timezone.localdate()
+        # день салона, а не сервера (GH #2490)
+        from_date = salon_today(getattr(request, "tenant", None))
 
     to_date = _one("to")
     if to_date is None and request.GET.get("to"):

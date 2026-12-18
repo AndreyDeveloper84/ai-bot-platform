@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from datetime import date as date_cls
 from datetime import datetime, timedelta
 from typing import Any
-from apps.tenancy.timezones import salon_zone
+from apps.tenancy.timezones import salon_today
 
 logger = logging.getLogger(__name__)
 
@@ -426,14 +426,12 @@ def parse_explicit_date(text: str, *, today: date_cls) -> date_cls | None:
 def local_today(tenant: Any, *, now: datetime | None = None) -> date_cls:
     """Today's calendar date in the salon's zone.
 
-    The server runs on UTC; between 21:00 and midnight Moscow time «сегодня»
-    computed server-side is YESTERDAY for the salon. Every "today" on the
-    booking path goes through here.
+    The server runs on UTC; from midnight to 03:00 Moscow time (21:00–24:00
+    UTC) «сегодня» computed server-side is YESTERDAY for the salon. Every
+    "today" on the booking path goes through here; the rule itself lives in
+    :func:`apps.tenancy.timezones.salon_today`.
     """
-    from django.utils import timezone as dj_timezone
-
-    moment = now or dj_timezone.now()
-    return moment.astimezone(salon_zone(tenant)).date()
+    return salon_today(tenant, now=now)
 
 
 def resolve_date(pref: TimePreference | None, today: date_cls) -> str | None:

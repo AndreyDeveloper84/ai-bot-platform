@@ -184,7 +184,7 @@ def _world(monkeypatch: pytest.MonkeyPatch, settings) -> None:
     # test_plan_step_from_screen_2876 (r1–r3), там база настоящая.
     monkeypatch.setattr("apps.consent.services.person_channel_shells", lambda bot_user: [bot_user])
     monkeypatch.setattr(ayla_link, "ensure_ayla_link", lambda bot_user, trigger="": AYLA_USER)
-    monkeypatch.setattr(step, "_today", lambda: date(2026, 10, 10))
+    monkeypatch.setattr(step, "_today", lambda tenant=None: date(2026, 10, 10))
     monkeypatch.setattr(
         "apps.orchestrator.open_question.write_conversation_state",
         lambda conversation, key, value: (

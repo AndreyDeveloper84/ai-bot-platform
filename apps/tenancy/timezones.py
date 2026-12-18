@@ -38,7 +38,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -89,3 +89,22 @@ def salon_iso(moment: datetime | None, zone: ZoneInfo) -> str | None:
     if moment.tzinfo is None:
         return moment.replace(tzinfo=zone).isoformat()
     return moment.astimezone(zone).isoformat()
+
+
+def salon_today(tenant: Any, *, now: datetime | None = None) -> date:
+    """Календарный день салона ``tenant`` — «сегодня» по его часам (GH #2490).
+
+    Сервер живёт по UTC, и его «сегодня» для салона — вчера, пока в салоне не
+    настанет час его смещения: с 00:00 до 03:00 в Москве, до 05:00 в
+    Екатеринбурге. Окно, отсчитанное от серверного дня, начинается с дня,
+    который в салоне уже прошёл, и на день короче с дальнего края.
+
+    ``now`` — осознанный момент вместо текущего (шов для тестов и для путей,
+    у которых момент уже на руках). Пояс — :func:`salon_zone` без флагов
+    отказа: день показа, а не обязательство.
+    """
+
+    from django.utils import timezone as dj_timezone
+
+    moment = now or dj_timezone.now()
+    return moment.astimezone(salon_zone(tenant)).date()

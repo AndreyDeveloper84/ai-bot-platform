@@ -1160,7 +1160,7 @@ class AylaBookingHTTPClient:
         if cached is not None:
             return cached
 
-        today = date_cls.today()
+        today = _salon_today()
         out: list[str] = []
         clamped_window = min(max(window_days, 0), MAX_AVAILABLE_DATES_WINDOW_DAYS)
         for offset in range(clamped_window):
@@ -2601,6 +2601,20 @@ def _tenant_id_for_cache() -> str:
 
     tenant = current_tenant()
     return str(tenant.id) if tenant is not None else "_none_"
+
+
+def _salon_today() -> date_cls:
+    """Первый день веера свободных дней — «сегодня» салона (GH #2490).
+
+    ``date.today()`` здесь был днём сервера (UTC): после полуночи в салоне веер
+    начинался со вчерашнего дня и не доходил до последнего дня окна. Салон —
+    тот же, которым ограничены ключи кэша и чтения каталога
+    (``current_tenant``); вне его области — запасной пояс правила.
+    """
+    from apps.tenancy.context import current_tenant
+    from apps.tenancy.timezones import salon_today
+
+    return salon_today(current_tenant())
 
 
 def _require_tenant_id() -> str:
