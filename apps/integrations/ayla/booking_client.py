@@ -32,6 +32,7 @@ consenting client (``IsBotServiceWithVerifiedClient``) and verify the
 from __future__ import annotations
 
 import email.utils
+import hashlib
 import logging
 import math
 import random
@@ -1219,15 +1220,39 @@ class AylaBookingHTTPClient:
             body["provenance"] = provenance
         if consent is not None:
             body["consent"] = consent
-        resp = self._request(
-            "POST",
-            "appointments/",
-            external_user_id=external_user_id,
-            json_body=body,
-            idempotency_key=idempotency_key,
-            purpose="booking",
-        )
-        data = self._ok(resp, success=(200, 201))
+        # GH #2499: ключ вызывающих собран из содержания намерения (человек,
+        # мастер, услуга, время), а каталог ищет запись по ключу без срока
+        # давности и без оглядки на статус. «Записался → отменил → записался
+        # туда же» возвращал первую запись, уже отменённую, и её объявляли
+        # созданной. Запись в конечном статусе только что созданной не бывает:
+        # такой ответ значит «ключ потрачен». Тогда создание повторяется с
+        # ключом, выведенным из прежнего и из вернувшейся записи, — повтор
+        # всей операции пройдёт ту же цепочку и получит ту же новую запись.
+        key = idempotency_key
+        for _ in range(CREATE_KEY_CHAIN_LIMIT):
+            resp = self._request(
+                "POST",
+                "appointments/",
+                external_user_id=external_user_id,
+                json_body=body,
+                idempotency_key=key,
+                purpose="booking",
+            )
+            data = self._ok(resp, success=(200, 201))
+            spent_id = _spent_appointment_id(data) if key else None
+            if spent_id is None or not key:
+                break
+            logger.info(
+                "booking_client.create.key_spent appointment=%s status=%s",
+                spent_id,
+                data.get("status"),
+            )
+            key = _next_create_key(key, spent_id)
+        else:
+            # Столько раз отменённая запись на одно и то же — не то, что можно
+            # молча объявить созданным. Отказ: ни записи, ни «записал».
+            logger.error("booking_client.create.key_chain_exhausted")
+            raise BookingAPIError("create_key_chain_exhausted")
         # DRF-997: a successful write may consume the slot we cached, so
         # drop the affected date(s) from the short-lived slot/dates cache.
         _invalidate_slot_date_caches(
@@ -2589,6 +2614,41 @@ def _parse_retry_after(value: str | None) -> float:
     except (ValueError, TypeError, OverflowError):
         # Non-parseable values are treated as "no hint".
         return 0.0
+
+
+#: Сколько раз создание идёт дальше по цепочке ключей (GH #2499). Звено — одна
+#: ранее созданная и завершённая запись на те же мастера, услугу и время.
+CREATE_KEY_CHAIN_LIMIT = 6
+
+#: Статусы каталога, в которых запись закончена (``Appointment.TERMINAL_STATUSES``).
+_SPENT_STATUSES = frozenset({"cancelled", "completed", "no_show"})
+
+
+def _spent_appointment_id(data: Any) -> str | None:
+    """Идентификатор записи, если ответ создания — запись в конечном статусе.
+
+    ``None`` — ответ похож на только что созданную запись (или статус не
+    прочитан: неизвестное не читается как «потрачен» — второй запрос на то же
+    время был бы вторым визитом).
+    """
+    if not isinstance(data, dict):
+        return None
+    status = data.get("status")
+    appointment_id = data.get("id")
+    if not isinstance(status, str) or status.strip().lower() not in _SPENT_STATUSES:
+        return None
+    if not appointment_id:
+        # Законченная запись без идентификатора: ни объявить её созданной, ни
+        # вывести из неё следующий ключ нельзя.
+        logger.warning("booking_client.create.spent_without_id status=%s", status)
+        raise BookingAPIError("create_answer_unusable")
+    return str(appointment_id)
+
+
+def _next_create_key(key: str, spent_appointment_id: str) -> str:
+    """Следующий ключ цепочки: из прежнего ключа и потраченной на него записи."""
+    seed = f"{key}|after|{spent_appointment_id}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
 
 
 def _tenant_id_for_cache() -> str:
