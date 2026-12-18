@@ -31,6 +31,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+from tests.support.settings_modules import set_aside
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
@@ -49,14 +51,8 @@ REQUIRED_ENV = {
 @pytest.fixture
 def _restore_production_module() -> Iterator[None]:
     """Импорт с побочным эффектом — предмет теста; модуль за собой убираем."""
-    import sys
-
-    saved = sys.modules.pop("config.settings.production", None)
-    yield
-    if saved is not None:
-        sys.modules["config.settings.production"] = saved
-    else:
-        sys.modules.pop("config.settings.production", None)
+    with set_aside("config.settings.production"):
+        yield
 
 
 def _with_required(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -14,6 +14,8 @@ import importlib
 from collections.abc import Iterator
 
 import pytest
+
+from tests.support.settings_modules import set_aside
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
@@ -43,14 +45,8 @@ def _restore_production_module() -> Iterator[None]:
     is exactly what we're testing — but we mustn't leave a half-imported
     module in `sys.modules` for the next test.
     """
-    import sys
-
-    saved = sys.modules.pop("config.settings.production", None)
-    yield
-    if saved is not None:
-        sys.modules["config.settings.production"] = saved
-    else:
-        sys.modules.pop("config.settings.production", None)
+    with set_aside("config.settings.production"):
+        yield
 
 
 class TestProductionFailFast:

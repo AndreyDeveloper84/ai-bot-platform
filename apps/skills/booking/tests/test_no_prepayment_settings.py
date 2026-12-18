@@ -11,10 +11,11 @@ silently becoming an empty allowlist.
 from __future__ import annotations
 
 import importlib
-import sys
 from collections.abc import Iterator
 
 import pytest
+
+from tests.support.settings_modules import set_aside
 from django.conf import settings as dj_settings
 from django.core.exceptions import ImproperlyConfigured
 
@@ -32,12 +33,8 @@ def _restore_base_module() -> Iterator[None]:
     is exactly what we're testing — but we mustn't leave a half-imported
     module in ``sys.modules`` for the next test.
     """
-    saved = sys.modules.pop("config.settings.base", None)
-    yield
-    if saved is not None:
-        sys.modules["config.settings.base"] = saved
-    else:
-        sys.modules.pop("config.settings.base", None)
+    with set_aside("config.settings.base"):
+        yield
 
 
 @pytest.mark.usefixtures("_restore_base_module")

@@ -43,6 +43,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
+from tests.support.settings_modules import set_aside
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
@@ -61,14 +63,8 @@ REQUIRED_ENV = {
 @pytest.fixture
 def _restore_production_module() -> Iterator[None]:
     """Как в ``test_catalog_settings``: импорт с побочным эффектом — предмет теста."""
-    import sys
-
-    saved = sys.modules.pop("config.settings.production", None)
-    yield
-    if saved is not None:
-        sys.modules["config.settings.production"] = saved
-    else:
-        sys.modules.pop("config.settings.production", None)
+    with set_aside("config.settings.production"):
+        yield
 
 
 def _with_required(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -268,15 +264,9 @@ class TestEveryContourDeclaresIt:
         означало бы заглушечные ссылки вопреки контуру (DRF-1391 про ту же
         механику)."""
         import importlib
-        import sys
 
         monkeypatch.setenv("AYLA_PAYMENTS_TEST_MODE", "false")
         name = f"config.settings.{module}"
-        saved = sys.modules.pop(name, None)
-        try:
+        with set_aside(name):
             loaded = importlib.import_module(name)
             assert loaded.AYLA_PAYMENTS_TEST_MODE is False
-        finally:
-            sys.modules.pop(name, None)
-            if saved is not None:
-                sys.modules[name] = saved

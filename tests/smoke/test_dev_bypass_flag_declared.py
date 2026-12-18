@@ -20,11 +20,12 @@ half:
 from __future__ import annotations
 
 import importlib
-import sys
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+from tests.support.settings_modules import set_aside
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
@@ -46,12 +47,8 @@ REQUIRED_STAGING_ENV = {"DJANGO_SECRET_KEY": REQUIRED_PRODUCTION_ENV["DJANGO_SEC
 
 
 def _restore(name: str) -> Iterator[None]:
-    saved = sys.modules.pop(name, None)
-    yield
-    if saved is not None:
-        sys.modules[name] = saved
-    else:
-        sys.modules.pop(name, None)
+    with set_aside(name):
+        yield
 
 
 @pytest.fixture

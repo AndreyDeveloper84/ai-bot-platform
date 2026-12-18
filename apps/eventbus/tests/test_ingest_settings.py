@@ -15,11 +15,12 @@ NOT the happy path any more; that lives in ``test_ingest_pilot_allowlist``.
 from __future__ import annotations
 
 import importlib
-import sys
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+from tests.support.settings_modules import set_aside
 from django.conf import settings as dj_settings
 from django.test import override_settings
 
@@ -37,12 +38,8 @@ class TestAttributesDeclared:
 @pytest.fixture
 def _restore_staging_module() -> Iterator[None]:
     """Reload ``config.settings.staging`` cleanly after the scenario."""
-    saved = sys.modules.pop("config.settings.staging", None)
-    yield
-    if saved is not None:
-        sys.modules["config.settings.staging"] = saved
-    else:
-        sys.modules.pop("config.settings.staging", None)
+    with set_aside("config.settings.staging"):
+        yield
 
 
 @pytest.mark.usefixtures("_restore_staging_module")
