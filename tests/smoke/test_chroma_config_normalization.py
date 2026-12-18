@@ -20,6 +20,8 @@ from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from tests.support.settings_modules import set_aside
 from django.core.exceptions import ImproperlyConfigured
 
 import config.settings.base as base_settings
@@ -92,14 +94,8 @@ class TestBaseTokenNormalization:
 @pytest.fixture
 def _restore_production_module() -> Iterator[None]:
     """Reload ``config.settings.production`` cleanly after the scenario."""
-    import sys
-
-    saved = sys.modules.pop("config.settings.production", None)
-    yield
-    if saved is not None:
-        sys.modules["config.settings.production"] = saved
-    else:
-        sys.modules.pop("config.settings.production", None)
+    with set_aside("config.settings.production"):
+        yield
 
 
 def _set_required_production_env(monkeypatch: pytest.MonkeyPatch) -> None:

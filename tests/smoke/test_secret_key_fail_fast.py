@@ -21,10 +21,11 @@ DRF-2346 tests): ``ImproperlyConfigured`` at import, not ``assert``.
 from __future__ import annotations
 
 import importlib
-import sys
 from collections.abc import Iterator
 
 import pytest
+
+from tests.support.settings_modules import set_aside
 from django.core.exceptions import ImproperlyConfigured
 
 from config.settings.base import secret_key_or_refuse
@@ -51,12 +52,8 @@ REFUSED = [
 
 
 def _restore(name: str) -> Iterator[None]:
-    saved = sys.modules.pop(name, None)
-    yield
-    if saved is not None:
-        sys.modules[name] = saved
-    else:
-        sys.modules.pop(name, None)
+    with set_aside(name):
+        yield
 
 
 @pytest.fixture
