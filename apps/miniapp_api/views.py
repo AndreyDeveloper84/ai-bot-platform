@@ -1980,6 +1980,12 @@ def _reschedule_confirm_via_ayla(bot_user, booking_id: str, raw_body: bytes) -> 
     обязательно: без него «10:00 → 12:00 → снова 10:00» повторил бы первый
     ключ, и канон вправе ответить сохранённым 200, не двинув запись.
 
+    Версия записи — тоже часть ключа, когда зеркало её знает (GH #2492).
+    «Откуда» и «куда» повторяются на круге «10:00 → 12:00 → 10:00 → снова
+    12:00», а версия за это время выросла: канон на прежний ключ с другим
+    телом (``expected_version``) отвечает 422 IDEMPOTENCY_CONFLICT — сутки,
+    пока жив ключ. Повтор того же нажатия версию не меняет.
+
     После 200 канона ручка сдвигает в зеркале ТОЛЬКО время — названное
     исключение из правила «зеркало пишут потребители событий», по прецеденту
     чата (комментарий у места записи). ``new_booking`` — строка зеркала с
@@ -2010,9 +2016,11 @@ def _reschedule_confirm_via_ayla(bot_user, booking_id: str, raw_body: bytes) -> 
     new_iso = new_visit_at.isoformat()
     from_utc = proxy.start_at.astimezone(UTC).isoformat() if proxy.start_at else ""
     to_utc = new_visit_at.astimezone(UTC).isoformat()
-    seed = "|".join(
-        [external_user_id_for(bot_user), "reschedule", str(booking_id), from_utc, to_utc]
-    )
+    expected_version = proxy.last_applied_appointment_version
+    seed_parts = [external_user_id_for(bot_user), "reschedule", str(booking_id), from_utc, to_utc]
+    if expected_version is not None:
+        seed_parts.append(f"v{expected_version}")
+    seed = "|".join(seed_parts)
     idempotency_key = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
 
     try:
@@ -2025,7 +2033,7 @@ def _reschedule_confirm_via_ayla(bot_user, booking_id: str, raw_body: bytes) -> 
             # (DRF-2537) — тогда поле не отправляется вовсе
             # (booking_client: ``if expected_version is not None``), то есть
             # это «не проверять», а не «отказать».
-            expected_version=proxy.last_applied_appointment_version,
+            expected_version=expected_version,
             idempotency_key=idempotency_key,
             specialist_id=str(proxy.specialist_id) if proxy.specialist_id else None,
             service_id=str(proxy.service_id) if proxy.service_id else None,

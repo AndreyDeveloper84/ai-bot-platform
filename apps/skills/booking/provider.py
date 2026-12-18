@@ -352,7 +352,17 @@ class AylaYClientsAdapter:
         a new appointment id); the Ayla path moves the same booking so the
         mirror keeps one stable identity.
         """
-        key = _idempotency_key(self._external_user_id, "reschedule", record_id, datetime)
+        # GH #2492: версия записи — часть намерения. Каталог хранит ключ сутки
+        # вместе с отпечатком тела (время + ``expected_version``) и на тот же
+        # ключ с другим телом отвечает 422 IDEMPOTENCY_CONFLICT. Без версии в
+        # ключе «А → Б → А → снова Б» и повтор после отказа по устаревшей
+        # версии несли ключ первого переноса — и сутки получали конфликт.
+        # Версия приходит из подтверждённого превью, поэтому повтор того же
+        # нажатия ключ не меняет. Версия неизвестна — ключ прежний.
+        parts: list[Any] = [record_id, datetime]
+        if expected_version is not None:
+            parts.append(f"v{expected_version}")
+        key = _idempotency_key(self._external_user_id, "reschedule", *parts)
         # DRF-997: pass the proxy's specialist/service/old_date so the client can
         # invalidate the short-lived slot/dates cache after a successful move.
         specialist_id: str | None = None

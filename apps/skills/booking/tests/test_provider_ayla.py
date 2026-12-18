@@ -401,6 +401,54 @@ class TestWrites:
         assert call["appointment_id"] == _APPT_UUID
         assert call["new_start_datetime"] == "2026-06-11T16:00:00+03:00"
 
+    @pytest.mark.django_db
+    def test_reschedule_key_carries_the_version_gh2492(self) -> None:
+        """Каталог хранит ключ сутки вместе с телом (время + версия) и на тот
+        же ключ с другой версией отвечает 422. «А → Б → А → снова Б»: первый
+        и третий перенос — одно время, разные версии, значит разные ключи."""
+        fake = FakeAylaBooking()
+        adapter = _adapter(fake)
+        to_b, to_a = "2026-06-11T16:00:00+03:00", "2026-06-11T12:00:00+03:00"
+
+        adapter.reschedule_record(record_id=_APPT_UUID, datetime=to_b, expected_version=1)
+        adapter.reschedule_record(record_id=_APPT_UUID, datetime=to_a, expected_version=2)
+        adapter.reschedule_record(record_id=_APPT_UUID, datetime=to_b, expected_version=3)
+
+        keys = [c["idempotency_key"] for c in fake.calls]
+        assert [c["expected_version"] for c in fake.calls] == [1, 2, 3]
+        assert keys[0] != keys[2]
+        assert len(set(keys)) == 3
+
+    @pytest.mark.django_db
+    def test_reschedule_retry_of_one_confirmation_keeps_the_key_gh2492(self) -> None:
+        """Та же версия и то же время — тот же ключ: каталог ответит
+        сохранённым. Что повтор нажатия несёт ту же версию, обеспечивает
+        payload подтверждения (``tools.execute_reschedule``), не этот тест."""
+        fake = FakeAylaBooking()
+        adapter = _adapter(fake)
+        when = "2026-06-11T16:00:00+03:00"
+
+        adapter.reschedule_record(record_id=_APPT_UUID, datetime=when, expected_version=7)
+        adapter.reschedule_record(record_id=_APPT_UUID, datetime=when, expected_version=7)
+
+        assert fake.calls[0]["idempotency_key"] == fake.calls[1]["idempotency_key"]
+
+    @pytest.mark.django_db
+    def test_reschedule_key_without_a_version_is_the_old_key_gh2492(self) -> None:
+        """Версия неизвестна — ключ прежний: человек, запись, новое время."""
+        import hashlib
+
+        fake = FakeAylaBooking()
+        when = "2026-06-11T16:00:00+03:00"
+
+        _adapter(fake).reschedule_record(record_id=_APPT_UUID, datetime=when)
+
+        seed = "|".join(["bot:telegram:42", "reschedule", _APPT_UUID, when])
+        assert (
+            fake.calls[0]["idempotency_key"]
+            == hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+        )
+
 
 # ─── error translation ──────────────────────────────────────────────────────
 
