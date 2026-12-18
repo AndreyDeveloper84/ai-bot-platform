@@ -117,7 +117,7 @@ def _world(monkeypatch: pytest.MonkeyPatch, settings) -> None:
     store = FakeRedis()
     monkeypatch.setattr(state_mod, "_redis_client", lambda: store)
     monkeypatch.setattr(ayla_link, "ensure_ayla_link", lambda bot_user, trigger="": AYLA_USER)
-    monkeypatch.setattr(step, "_today", lambda: date(2026, 10, 10))
+    monkeypatch.setattr(step, "_today", lambda tenant=None: date(2026, 10, 10))
 
 
 @pytest.fixture
