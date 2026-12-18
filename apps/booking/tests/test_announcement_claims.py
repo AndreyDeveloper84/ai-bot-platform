@@ -888,7 +888,11 @@ class TestRollback:
         assert send.calls == []
         assert _proxy().salon_notified_at is None
 
-        handle_booking_created(_created_envelope(event_id=EVENT_ID_REDELIVERY))
+        # The retry arrives the way every event does — inside the dispatcher's
+        # transaction. The handler locks the mirror row (#1147), and a row
+        # lock outside a transaction is an error on Postgres.
+        with transaction.atomic():
+            handle_booking_created(_created_envelope(event_id=EVENT_ID_REDELIVERY))
 
         assert len(send.salon) == 1
         assert _proxy().salon_notified_at is not None

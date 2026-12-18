@@ -1189,10 +1189,30 @@ def handle_booking_created(envelope: IngestEnvelope) -> None:
     )
 
     if not created:
-        # Existing row. N-Adv2 tenant guard FIRST, then short-circuit,
-        # then update. ``tenant`` is deliberately excluded from update
-        # fields so the first-writer's tenant_id is immutable — a
-        # spoofer with a stale event_id can't rewrite ownership.
+        # Existing row. ``get_or_create`` above read it without a lock, and
+        # ``booking.cancelled`` / ``booking.confirmed`` take one — either may
+        # have committed since (#1147). So the row is read again under the
+        # lock, in the order those two handlers keep: the lock, the N-Adv2
+        # tenant guard, the replay short-circuit, the update. The guard and
+        # the two checks under it — «this very event again» and «already
+        # past creation» — go by the row as it is NOW. Without the lock a
+        # late creation event painted its own status over a cancellation
+        # that had just landed, or announced a «new booking» by a status
+        # that was already history.
+        #
+        # What the lock does NOT change is whose values get written. Past
+        # those checks they are the event's own: the UPDATE below puts every
+        # field of ``create_defaults`` but ``tenant`` (and the price, when
+        # the event carries none) over a row that has not moved past
+        # creation, and the reminders and the announcements take the event's
+        # time and ids. The lock settles which status this handler believes,
+        # not which values it writes.
+        proxy = RemoteBookingProxy.all_tenants.select_for_update().get(
+            appointment_id=appointment_id
+        )
+        # ``tenant`` is deliberately excluded from update fields so the
+        # first-writer's tenant_id is immutable — a spoofer with a stale
+        # event_id can't rewrite ownership.
         _assert_proxy_tenant(proxy=proxy, expected_tenant=tenant, envelope=envelope)
         if proxy.last_synced_event_id == envelope.event_id:
             logger.info(
