@@ -1219,7 +1219,9 @@ class TestSlotPickCallback:
         row = PendingBookingAction.all_tenants.get(pk=token)
         assert row.payload["master_id"] == master_uuid
         assert row.payload["service_id"] == service_uuid
-        assert row.payload["slot_datetime"] == f"{BOOKING_DATE}T14:00:00"
+        # A slot the catalogue gave without a datetime is rebuilt as a bare
+        # wall clock; the preview gives it the salon's offset (GitHub #2489).
+        assert row.payload["slot_datetime"] == f"{BOOKING_DATE}T14:00:00+03:00"
         assert client.times_calls == [
             {"staff_id": master_uuid, "date": BOOKING_DATE, "service_ids": [service_uuid]}
         ]

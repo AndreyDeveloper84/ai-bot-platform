@@ -115,7 +115,12 @@ class _OneFreeSlot(FakeAyla):
         return []
 
 
-def _reschedule_in_the_chat(tenant: Tenant, me: BotUser, fake: FakeAyla, new_datetime: str):
+def _reschedule_in_the_chat(
+    tenant: Tenant, me: BotUser, fake: FakeAyla, new_datetime: str, *, stored: str | None = None
+):
+    """Preview, then the ✅ tap. ``stored`` overwrites the time in the pending
+    payload between the two — a preview kept from before the salon's offset
+    was added there (GitHub #2489)."""
     with tenant_scope(tenant):
         preview = reschedule_booking(
             client=_adapter(fake),
@@ -125,6 +130,8 @@ def _reschedule_in_the_chat(tenant: Tenant, me: BotUser, fake: FakeAyla, new_dat
         )
         assert not preview.error and preview.pending is not None
         payload = PendingBookingAction.all_tenants.get(pk=preview.pending.token).payload
+        if stored is not None:
+            payload = {**payload, "new_datetime": stored}
         return execute_reschedule(
             client=_adapter(fake), payload=payload, tenant=tenant, bot_user=me
         )
@@ -154,15 +161,17 @@ def _rescheduled_event(tenant: Tenant, *, new_start_at: str) -> IngestEnvelope:
 
 
 @pytest.mark.parametrize(
-    "new_datetime",
+    "stored",
     [
-        # What the prompt asks the model for: «ISO … локальное время».
+        # A pending payload with the time as the prompt asks the model for it
+        # — «ISO … локальное время». The preview gives such a string the
+        # salon's offset since GitHub #2489; one stored before that, or by any
+        # other writer, is still UTC to ``_parse_iso_datetime``.
         pytest.param("2026-12-19T16:00:00", id="no-offset"),
-        # What the model echoes once the list shows it the salon's offset.
         pytest.param("2026-12-19T16:00:00+03:00", id="salon-offset"),
     ],
 )
-def test_a_chat_reschedule_keeps_the_catalogues_time(new_datetime: str) -> None:
+def test_a_chat_reschedule_keeps_the_catalogues_time(stored: str) -> None:
     tenant = _salon("clock-move", "Europe/Moscow")
     me = _person(tenant)
     _seed_billing_row(tenant, me)
@@ -174,10 +183,10 @@ def test_a_chat_reschedule_keeps_the_catalogues_time(new_datetime: str) -> None:
     )
     moved_to = dt.datetime(2026, 12, 19, 13, 0, tzinfo=UTC)
 
-    result = _reschedule_in_the_chat(tenant, me, fake, new_datetime)
+    result = _reschedule_in_the_chat(tenant, me, fake, "2026-12-19T16:00:00+03:00", stored=stored)
 
     assert not result.error
-    assert [call["new_start_datetime"] for call in fake.reschedule_calls] == [new_datetime]
+    assert [call["new_start_datetime"] for call in fake.reschedule_calls] == [stored]
     proxy = RemoteBookingProxy.all_tenants.get(appointment_id=uuid.UUID(_APPT))
     assert (proxy.start_at, proxy.end_at) == (moved_to, moved_to + dt.timedelta(hours=1))
     billing = BookingRequest.all_tenants.get(comment__contains=f"yclients_record_id={_APPT}")
