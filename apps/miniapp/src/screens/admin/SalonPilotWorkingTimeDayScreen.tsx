@@ -77,6 +77,8 @@ import {
   isYmd,
   listsUnreadable,
   loadDraft,
+  offSignature,
+  plainRemovals,
   rebaseDraft,
   salonToday,
   saveDraft,
@@ -85,6 +87,7 @@ import {
   snapshotOf,
   snapshotsDiffer,
   stepsFor,
+  sweepDrafts,
   timeOptions,
   toMinutes,
   visibleTimeOff,
@@ -176,7 +179,7 @@ function newKey(): string {
   return `new-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function SalonPilotWorkingTimeDayScreen() {
+export function SalonPilotWorkingTimeDayScreen({ ownerId }: { ownerId: string }) {
   const { masterId = "", date = "" } = useParams<{ masterId: string; date: string }>();
   const navigate = useNavigate();
   const online = useOnline();
@@ -224,10 +227,10 @@ export function SalonPilotWorkingTimeDayScreen() {
   const editDraft = useCallback(
     (next: DayDraft) => {
       setDraft(next);
-      if (hasIntent(next)) saveDraft(masterId, ymd, next);
-      else clearDraft(masterId, ymd);
+      if (hasIntent(next)) saveDraft(ownerId, masterId, ymd, next);
+      else clearDraft(ownerId, masterId, ymd);
     },
-    [masterId, ymd],
+    [ownerId, masterId, ymd],
   );
 
   const toWeek = useCallback(
@@ -236,9 +239,85 @@ export function SalonPilotWorkingTimeDayScreen() {
   );
 
   const leave = useCallback(() => {
-    clearDraft(masterId, ymd);
+    clearDraft(ownerId, masterId, ymd);
     toWeek();
-  }, [masterId, ymd, toWeek]);
+  }, [ownerId, masterId, ymd, toWeek]);
+
+
+  useEffect(() => {
+    if (!ymd) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setPhase({ kind: "loading" });
+    sweepDrafts();
+    void (async () => {
+      try {
+        const [detail, day, book] = await Promise.all([
+          getMasterDetail(masterId, { signal }),
+          readDay(masterId, ymd, signal),
+          readBookings(masterId, ymd, signal),
+        ]);
+        if (signal.aborted) return;
+        let next = freshDraft(day.snap, fallbackInterval(day.schedule));
+        let wasRestored = false;
+        let wasStale = false;
+        const today = salonToday(book.tz);
+        const isPast = ymd < today;
+        // Править нельзя — показывается живое, а не черновик. У прошедшей даты
+        // он уже не пригодится; у остальных ждёт: право или разбор вернутся.
+        const canEdit = !isPast && day.exceptions.writable && !listsUnreadable(day.exceptions);
+        if (isPast) clearDraft(ownerId, masterId, ymd);
+        const stored = canEdit ? loadDraft(ownerId, masterId, ymd) : null;
+        if (stored) {
+          // Черновик сделан на другом снимке — переносим намерения на живое и
+          // говорим об этом; исполненный или пустой — выбрасываем.
+          const rebased = rebaseDraft(day.snap, stored);
+          if (hasIntent(rebased)) {
+            next = rebased;
+            wasRestored = true;
+            wasStale = stored.basis !== snapshotKey(day.snap);
+          } else {
+            clearDraft(ownerId, masterId, ymd);
+          }
+        }
+        setDraft(next);
+        setRestored(wasRestored);
+        setStale(wasStale);
+        setPhase({
+          kind: "ready",
+          data: {
+            detail,
+            schedule: day.schedule,
+            exceptions: day.exceptions,
+            bookings: book.bookings,
+            today,
+            snap: day.snap,
+          },
+        });
+      } catch (err) {
+        if (signal.aborted) return;
+        setPhase({ kind: "error", err });
+      } finally {
+        if (!ready.current && !signal.aborted) {
+          ready.current = true;
+          signalReady();
+        }
+      }
+    })();
+    return () => controller.abort();
+  }, [ownerId, masterId, ymd, reload]);
+
+  const data = phase.kind === "ready" ? phase.data : null;
+  const closure = data ? closureOn(data.exceptions.closures.rows, ymd) : null;
+  const unreadable = data ? listsUnreadable(data.exceptions) : false;
+  const past = data ? ymd < data.today : false;
+  const readOnly = !data || past || !data.exceptions.writable || unreadable;
+  const visible: VisibleTimeOff[] = data && draft ? visibleTimeOff(data.snap, draft) : [];
+  /** Что снимется вместе с выходным: списка строк у выходного на экране нет. */
+  const offRemovals =
+    data && draft && !draft.working && !readOnly
+      ? data.snap.timeOff.filter((o) => o.editable && plainRemovals(draft).includes(o.id))
+      : [];
 
   const onBack = useCallback(() => {
     // Посреди записи не уходим: сбой шага без экрана никто бы не увидел.
@@ -257,72 +336,14 @@ export function SalonPilotWorkingTimeDayScreen() {
       toWeek();
       return;
     }
+    // Только чтение: сохранённый черновик не показывался — и не стирается.
+    if (readOnly) {
+      toWeek();
+      return;
+    }
     leave();
-  }, [sheet, mode.kind, toWeek, leave]);
+  }, [sheet, mode.kind, readOnly, toWeek, leave]);
   const back = useScreenBack(backByAction(onBack));
-
-  useEffect(() => {
-    if (!ymd) return;
-    const controller = new AbortController();
-    const signal = controller.signal;
-    setPhase({ kind: "loading" });
-    void (async () => {
-      try {
-        const [detail, day, book] = await Promise.all([
-          getMasterDetail(masterId, { signal }),
-          readDay(masterId, ymd, signal),
-          readBookings(masterId, ymd, signal),
-        ]);
-        if (signal.aborted) return;
-        let next = freshDraft(day.snap, fallbackInterval(day.schedule));
-        let wasRestored = false;
-        let wasStale = false;
-        const stored = loadDraft(masterId, ymd);
-        if (stored) {
-          // Черновик сделан на другом снимке — переносим намерения на живое и
-          // говорим об этом; исполненный или пустой — выбрасываем.
-          const rebased = rebaseDraft(day.snap, stored);
-          if (hasIntent(rebased)) {
-            next = rebased;
-            wasRestored = true;
-            wasStale = stored.basis !== snapshotKey(day.snap);
-          } else {
-            clearDraft(masterId, ymd);
-          }
-        }
-        setDraft(next);
-        setRestored(wasRestored);
-        setStale(wasStale);
-        setPhase({
-          kind: "ready",
-          data: {
-            detail,
-            schedule: day.schedule,
-            exceptions: day.exceptions,
-            bookings: book.bookings,
-            today: salonToday(book.tz),
-            snap: day.snap,
-          },
-        });
-      } catch (err) {
-        if (signal.aborted) return;
-        setPhase({ kind: "error", err });
-      } finally {
-        if (!ready.current && !signal.aborted) {
-          ready.current = true;
-          signalReady();
-        }
-      }
-    })();
-    return () => controller.abort();
-  }, [masterId, ymd, reload]);
-
-  const data = phase.kind === "ready" ? phase.data : null;
-  const closure = data ? closureOn(data.exceptions.closures.rows, ymd) : null;
-  const unreadable = data ? listsUnreadable(data.exceptions) : false;
-  const past = data ? ymd < data.today : false;
-  const readOnly = !data || past || !data.exceptions.writable || unreadable;
-  const visible: VisibleTimeOff[] = data && draft ? visibleTimeOff(data.snap, draft) : [];
 
   const replaceData = useCallback(
     (next: { schedule: MasterSchedule; exceptions: MasterExceptions; snap: DaySnapshot }) => {
@@ -331,6 +352,19 @@ export function SalonPilotWorkingTimeDayScreen() {
       );
     },
     [],
+  );
+
+  /** Перечитанное исполнило намерения: черновика больше нет, кадр 8. */
+  const succeed = useCallback(
+    (after: { schedule: MasterSchedule; snap: DaySnapshot }) => {
+      writtenIntent.current = null;
+      clearDraft(ownerId, masterId, ymd);
+      setDraft(freshDraft(after.snap, fallbackInterval(after.schedule)));
+      setRestored(false);
+      setStale(false);
+      setMode({ kind: "success", snap: after.snap });
+    },
+    [ownerId, masterId, ymd],
   );
 
   /**
@@ -346,12 +380,7 @@ export function SalonPilotWorkingTimeDayScreen() {
       const after = await readDay(masterId, ymd);
       replaceData(after);
       if (draftApplied(after.snap, intent)) {
-        writtenIntent.current = null;
-        clearDraft(masterId, ymd);
-        setDraft(freshDraft(after.snap, fallbackInterval(after.schedule)));
-        setRestored(false);
-        setStale(false);
-        setMode({ kind: "success", snap: after.snap });
+        succeed(after);
         return;
       }
       editDraft(rebaseDraft(after.snap, intent));
@@ -370,7 +399,40 @@ export function SalonPilotWorkingTimeDayScreen() {
       if (cooldownTimer.current !== null) window.clearTimeout(cooldownTimer.current);
       cooldownTimer.current = window.setTimeout(() => setCooldown(false), RECHECK_MIN_INTERVAL_MS);
     }
-  }, [draft, masterId, ymd, replaceData, editDraft]);
+  }, [draft, masterId, ymd, replaceData, editDraft, succeed]);
+
+  /**
+   * Отказ посреди шагов, когда часть уже легла (401/403): перечитать дату,
+   * чтобы экран и черновик говорили о живом. Исполнено целиком (остальное
+   * сделал кто-то другой) — успех, `true`; иначе в черновике остаётся только
+   * несделанное. Чтение не удалось — прежний черновик уже лежит в хранилище.
+   */
+  const refreshAfterRefusal = useCallback(
+    async (intent: DayDraft): Promise<boolean> => {
+      try {
+        const after = await readDay(masterId, ymd);
+        replaceData(after);
+        if (draftApplied(after.snap, intent)) {
+          succeed(after);
+          return true;
+        }
+        const rest = rebaseDraft(after.snap, intent);
+        if (after.exceptions.writable && !listsUnreadable(after.exceptions)) {
+          editDraft(rest);
+        } else {
+          // Править больше нельзя: на экране живое, несделанное ждёт в хранилище.
+          if (hasIntent(rest)) saveDraft(ownerId, masterId, ymd, rest);
+          else clearDraft(ownerId, masterId, ymd);
+          setDraft(freshDraft(after.snap, fallbackInterval(after.schedule)));
+          setRestored(false);
+        }
+      } catch {
+        /* кадр отказа покажется и без свежего чтения */
+      }
+      return false;
+    },
+    [ownerId, masterId, ymd, replaceData, editDraft, succeed],
+  );
 
   // Кадр 9 обещает проверить самим: один раз — сразу после входа. Черновик в
   // «проверяем» не меняется, поэтому `settle` здесь стабилен.
@@ -433,11 +495,6 @@ export function SalonPilotWorkingTimeDayScreen() {
       setMode({ kind: "forbidden" });
       return;
     }
-    if (writeWindowClosed(appStartedAtMs())) {
-      saveDraft(masterId, ymd, draft);
-      setMode({ kind: "reopen" });
-      return;
-    }
     setMode({ kind: "saving" });
     try {
       const live = await readDay(masterId, ymd);
@@ -456,6 +513,13 @@ export function SalonPilotWorkingTimeDayScreen() {
       if (steps.length === 0) {
         setMessage(WT_COPY.day.nothingToSave);
         setMode({ kind: "edit" });
+        return;
+      }
+      // Окно записи — после чтения: «сохранять нечего» и «расписание могло
+      // измениться» говорятся и за его пределами, читать можно всегда.
+      if (writeWindowClosed(appStartedAtMs())) {
+        saveDraft(ownerId, masterId, ymd, draft);
+        setMode({ kind: "reopen" });
         return;
       }
 
@@ -502,17 +566,20 @@ export function SalonPilotWorkingTimeDayScreen() {
             done += 1;
             continue;
           }
-          if (failure.kind === "stale") {
-            saveDraft(masterId, ymd, draft);
-            setMode({ kind: "reopen" });
-            return;
-          }
-          if (failure.kind === "forbidden") {
-            setMode({ kind: "forbidden" });
+          if (failure.kind === "stale" || failure.kind === "forbidden") {
+            if (failure.kind === "stale") saveDraft(ownerId, masterId, ymd, draft);
+            // Часть уже легла — дата и черновик должны говорить о живом.
+            if (done > 0 && (await refreshAfterRefusal(effective))) return;
+            setMode({ kind: failure.kind === "stale" ? "reopen" : "forbidden" });
             return;
           }
           if (failure.kind === "unknown") {
             setMode({ kind: "pending" });
+            return;
+          }
+          if (failure.kind === "unsure") {
+            // Легло или нет — скажет только чтение; ждать нечего.
+            await settle();
             return;
           }
           if (failure.kind === "break_crosses") {
@@ -539,7 +606,18 @@ export function SalonPilotWorkingTimeDayScreen() {
       setMessage(WT_COPY.day.saveFailed);
       setMode({ kind: "edit" });
     }
-  }, [draft, data, masterId, ymd, replaceData, editDraft, runStep, settle]);
+  }, [
+    draft,
+    data,
+    ownerId,
+    masterId,
+    ymd,
+    replaceData,
+    editDraft,
+    runStep,
+    settle,
+    refreshAfterRefusal,
+  ]);
 
   const openSheet = (row: VisibleTimeOff | null) => {
     if (!draft) return;
@@ -548,6 +626,18 @@ export function SalonPilotWorkingTimeDayScreen() {
         ? { key: row.key, id: row.id, from: row.from, to: row.to, reason: row.reason, error: null }
         : { key: null, id: null, from: draft.start || "", to: draft.end || "", reason: "", error: null },
     );
+  };
+
+  /** Снятие сохранённой строки — вместе с тем, какой её видел человек. */
+  const withRemoved = (from: DayDraft, id: string): DayDraft => {
+    const seen = data?.snap.timeOff.find((o) => o.id === id);
+    return {
+      ...from,
+      removedIds: [...from.removedIds, id],
+      removedBasis: seen
+        ? { ...from.removedBasis, [id]: offSignature(seen) }
+        : from.removedBasis,
+    };
   };
 
   const applySheet = () => {
@@ -573,9 +663,8 @@ export function SalonPilotWorkingTimeDayScreen() {
         return;
       }
       next = {
-        ...draft,
-        removedIds: [...draft.removedIds, sheet.id],
-        added: [...draft.added, { key: newKey(), ...entry }],
+        ...withRemoved(draft, sheet.id),
+        added: [...draft.added, { key: newKey(), ...entry, replaces: sheet.id }],
       };
     }
     editDraft(next);
@@ -587,7 +676,7 @@ export function SalonPilotWorkingTimeDayScreen() {
     editDraft(
       row.id === null
         ? { ...draft, added: draft.added.filter((a) => a.key !== row.key) }
-        : { ...draft, removedIds: [...draft.removedIds, row.id] },
+        : withRemoved(draft, row.id),
     );
   };
 
@@ -599,7 +688,7 @@ export function SalonPilotWorkingTimeDayScreen() {
 
   const resetDraft = () => {
     if (!data) return;
-    clearDraft(masterId, ymd);
+    clearDraft(ownerId, masterId, ymd);
     setDraft(freshDraft(data.snap, fallbackInterval(data.schedule)));
     setRestored(false);
     setStale(false);
@@ -624,7 +713,7 @@ export function SalonPilotWorkingTimeDayScreen() {
           <ConflictView
             rows={mode.rows}
             onOpen={(id) => {
-              saveDraft(masterId, ymd, draft);
+              saveDraft(ownerId, masterId, ymd, draft);
               navigate(`/admin/bookings/${encodeURIComponent(id)}`, {
                 state: { from: workingTimeDayPath(masterId, ymd) },
               });
@@ -716,7 +805,7 @@ export function SalonPilotWorkingTimeDayScreen() {
             {restored ? (
               <p className="wt-note">
                 {WT_COPY.day.restored}{" "}
-                <button type="button" className="wt-link" onClick={resetDraft}>
+                <button type="button" className="wt-link" disabled={saving} onClick={resetDraft}>
                   {WT_COPY.day.reset}
                 </button>
               </p>
@@ -842,12 +931,21 @@ export function SalonPilotWorkingTimeDayScreen() {
                 </section>
               </>
             ) : (
-              <WtStateCard
-                tone="neutral"
-                icon={<IconCalendar />}
-                title={WT_COPY.day.dayOffTitle}
-                body={WT_COPY.day.dayOffBody}
-              />
+              <>
+                <WtStateCard
+                  tone="neutral"
+                  icon={<IconCalendar />}
+                  title={WT_COPY.day.dayOffTitle}
+                  body={WT_COPY.day.dayOffBody}
+                />
+                {/* В выходной списка недоступности нет — снятие не должно идти молча. */}
+                {offRemovals.length > 0 ? (
+                  <p className="wt-note">
+                    {WT_COPY.day.offRemovals}{" "}
+                    {offRemovals.map((o) => `${o.from} – ${o.to} · ${o.reason}`).join("; ")}
+                  </p>
+                ) : null}
+              </>
             )}
 
             {message ? (

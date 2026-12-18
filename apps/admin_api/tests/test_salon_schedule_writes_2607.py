@@ -442,6 +442,42 @@ class TestWhoMayAsk:
         assert resp.status_code == 404
         assert wire.exchanged == [] and wire.sent == []
 
+    def test_a_missing_master_is_told_apart_from_a_missing_row(
+        self, client, owner_bot_user, synced_master, other_tenant, monkeypatch
+    ) -> None:
+        """DRF-2936: on a removal the screen reads the catalog's 404 as "already
+        removed". "No such master" must not read so — and another salon's
+        master still answers exactly like an absent one."""
+        wire = _Wire(monkeypatch, catalog_status=404)
+        foreign = sync_shaped(
+            CatalogMaster.all_tenants.create(
+                tenant=other_tenant,
+                external_id=2609,
+                external_updated_at=datetime.now(tz=dt_timezone.utc),
+                name="Чужая",
+                ayla_user_id=uuid.uuid4(),
+            )
+        )
+
+        def remove(master_id):
+            return client.delete(
+                reverse(
+                    "admin_api:master_time_off_detail", args=[str(master_id), str(uuid.uuid4())]
+                ),
+                HTTP_AUTHORIZATION=init_data_header("5001"),
+            )
+
+        absent, other = remove(uuid.uuid4()), remove(foreign.id)
+        no_master = {"error": "not_found", "details": {"reason": "master_not_found"}}
+        assert (absent.status_code, absent.json()) == (404, no_master)
+        assert (other.status_code, other.json()) == (404, no_master)
+        assert wire.exchanged == [] and wire.sent == []
+
+        # The catalog's own 404 — the row is gone — carries no such reason.
+        gone = remove(synced_master.id)
+        assert (gone.status_code, gone.json()) == (404, {"error": "not_found"})
+        assert len(wire.sent) == 1
+
 
 _EVERY_WRITE = [
     (

@@ -20,7 +20,7 @@ import { useOnline } from "../../hooks/useOnline";
 import { useScreenBack } from "../../hooks/useScreenBack";
 import { listMasters, type MasterListItem } from "../../lib/admin-api";
 import { signalReady } from "../../lib/max-sdk";
-import { WT_COPY, workingTimeWeekPath } from "../../lib/salon-working-time";
+import { WT_COPY, sweepDrafts, workingTimeWeekPath } from "../../lib/salon-working-time";
 import { backTo } from "../../lib/screen-back";
 import {
   IconChevron,
@@ -72,6 +72,9 @@ export function SalonPilotWorkingTimeScreen() {
   const [query, setQuery] = useState("");
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const ready = useRef(false);
+
+  // Вход в раздел — подмести просроченные черновики дат на этом устройстве.
+  useEffect(() => sweepDrafts(), []);
 
   const load = useCallback(async (search: string, signal: AbortSignal) => {
     try {

@@ -259,7 +259,7 @@ function renderAt(entry: string | { pathname: string; state?: unknown }) {
       <Routes>
         <Route path="/admin/working-time" element={<SalonPilotWorkingTimeScreen />} />
         <Route path="/admin/working-time/:masterId" element={<SalonPilotWorkingTimeWeekScreen />} />
-        <Route path="/admin/working-time/:masterId/:date" element={<SalonPilotWorkingTimeDayScreen />} />
+        <Route path="/admin/working-time/:masterId/:date" element={<SalonPilotWorkingTimeDayScreen ownerId="u-1" />} />
         <Route path="*" element={<p>другой экран</p>} />
       </Routes>
       <Where />
@@ -367,6 +367,19 @@ describe("кадр 2 — неделя мастера", () => {
     fireEvent.click(screen.getByRole("button", { name: "Следующая неделя" }));
 
     expect(await screen.findByText("13 – 19 янв. 2031")).toBeInTheDocument();
+  });
+
+  it("листание недели перечитывает только даты: карточка мастера и обычная неделя — те же", async () => {
+    renderAt("/admin/working-time/m-1?week=2031-01-06");
+    await screen.findByText("6 – 12 янв. 2031");
+
+    fireEvent.click(screen.getByRole("button", { name: "Следующая неделя" }));
+    await screen.findByText("13 – 19 янв. 2031");
+
+    expect(mocked.detail).toHaveBeenCalledTimes(1);
+    expect(mocked.schedule).toHaveBeenCalledTimes(1);
+    expect(mocked.exceptions).toHaveBeenCalledTimes(2);
+    expect(mocked.day).toHaveBeenCalledTimes(2);
   });
 
   it("«График не настроен»; кнопка открывает правку отдельных дат", async () => {
@@ -550,7 +563,7 @@ describe("кадры 3–9 — одна дата", () => {
       to: "15:00",
       reason: "Личные дела",
     });
-    expect(window.localStorage.getItem(`max:wt-draft:m-1:${DAY}`)).toBeNull();
+    expect(window.localStorage.getItem(`max:wt-draft:u-1:m-1:${DAY}`)).toBeNull();
 
     // «Рабочие часы ›» — назад к правке: черновик начат заново, повтор пуст.
     fireEvent.click(screen.getByRole("button", { name: /Рабочие часы/ }));
@@ -621,7 +634,7 @@ describe("кадры 3–9 — одна дата", () => {
     fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
 
     expect(await screen.findByRole("heading", { name: "Откройте приложение заново" })).toBeInTheDocument();
-    expect(window.localStorage.getItem(`max:wt-draft:m-1:${DAY}`)).toContain("18:00");
+    expect(window.localStorage.getItem(`max:wt-draft:u-1:m-1:${DAY}`)).toContain("18:00");
     await settleScenario();
     expect(mocked.impact).not.toHaveBeenCalled();
     expectNoWrites();
@@ -650,7 +663,7 @@ describe("кадры 3–9 — одна дата", () => {
 
   it("черновик с другого снимка — перенесён на живое, сказано об этом, чужое не снимается", async () => {
     window.localStorage.setItem(
-      `max:wt-draft:m-1:${DAY}`,
+      `max:wt-draft:u-1:m-1:${DAY}`,
       JSON.stringify({
         savedAt: Date.now() - 30 * 60 * 1000,
         draft: {
@@ -682,7 +695,7 @@ describe("кадры 3–9 — одна дата", () => {
 
   it("черновик прежнего формата (без часов снимка) выбрасывается, а не применяется", async () => {
     window.localStorage.setItem(
-      `max:wt-draft:m-1:${DAY}`,
+      `max:wt-draft:u-1:m-1:${DAY}`,
       JSON.stringify({
         savedAt: Date.now(),
         draft: { basis: "old", hoursTouched: true, working: true, start: "10:00", end: "18:00", added: [], removedIds: [] },
@@ -692,12 +705,12 @@ describe("кадры 3–9 — одна дата", () => {
 
     expect(screen.getByLabelText("Окончание")).toHaveValue("19:00");
     expect(screen.queryByText(/которые вы не сохранили, восстановлены/)).toBeNull();
-    expect(window.localStorage.getItem(`max:wt-draft:m-1:${DAY}`)).toBeNull();
+    expect(window.localStorage.getItem(`max:wt-draft:u-1:m-1:${DAY}`)).toBeNull();
   });
 
   it("«Сбросить» возвращает живое и выбрасывает черновик", async () => {
     window.localStorage.setItem(
-      `max:wt-draft:m-1:${DAY}`,
+      `max:wt-draft:u-1:m-1:${DAY}`,
       JSON.stringify({
         savedAt: Date.now(),
         draft: {
@@ -718,7 +731,7 @@ describe("кадры 3–9 — одна дата", () => {
     fireEvent.click(screen.getByRole("button", { name: "Сбросить" }));
 
     expect(screen.getByLabelText("Окончание")).toHaveValue("19:00");
-    expect(window.localStorage.getItem(`max:wt-draft:m-1:${DAY}`)).toBeNull();
+    expect(window.localStorage.getItem(`max:wt-draft:u-1:m-1:${DAY}`)).toBeNull();
   });
 
   it("«назад» посреди записи не уводит с экрана", async () => {
