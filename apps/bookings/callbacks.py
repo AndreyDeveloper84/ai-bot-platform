@@ -57,6 +57,7 @@ from django.utils import timezone
 from apps.audit.services import write_audit
 from apps.booking.models import BookingReminder, PendingBookingAction
 from apps.booking.reminder_lookup import appointment_ref, ayla_appointment_id_of
+from apps.booking.reminder_names import reminder_names
 from apps.bookings.recheck import _ACTION_DROP, _recheck_booking_state
 from apps.channels.max.staff_outbound import MANAGER, send_to_staff
 from apps.bookings.keyboards import (
@@ -800,6 +801,11 @@ class BookingReminderCallbackSkill:
         per-tenant turn without one.
         """
         now = timezone.now()
+        # The line is built BEFORE the transaction opens: it may read the names
+        # from the mirror, and that lookup swallows its own failure. A database
+        # error swallowed inside ``atomic`` leaves the transaction unusable on
+        # Postgres — the handover would fail for the sake of a name.
+        reason = _reschedule_reason(reminder)
         with transaction.atomic():
             rowcount = BookingReminder.all_tenants.filter(
                 pk=reminder.pk,
@@ -820,7 +826,7 @@ class BookingReminderCallbackSkill:
             task = create_admin_task(
                 conversation,
                 task_type=AdminTask.TaskType.MANUAL,
-                reason=_reschedule_reason(reminder),
+                reason=reason,
             )
 
         write_audit(
@@ -891,11 +897,18 @@ def _reschedule_reason(reminder: BookingReminder) -> str:
 
     The phone is deliberately absent: an operator opens the person's card for
     that, and DRF-1039 keeps the client's number off the staff surfaces.
+
+    The names come by the rule the reminder texts use
+    (:func:`apps.booking.reminder_names.reminder_names`), read at the moment
+    of the press: a row a booking event made carries none of its own, and the
+    line used to read «услуга , мастер » for it. Call it outside a
+    transaction — see there.
     """
     visit = timezone.localtime(reminder.visit_at, salon_zone(reminder.tenant))
+    master_name, service_name = reminder_names(reminder)
     return (
         f"[перенос записи] запись {appointment_ref(reminder)}, визит {visit:%d.%m %H:%M}, "
-        f"услуга {reminder.service_name}, мастер {reminder.master_name} "
+        f"услуга {service_name or '—'}, мастер {master_name or '—'} "
         f"(напоминание {reminder.pk})"
     )
 

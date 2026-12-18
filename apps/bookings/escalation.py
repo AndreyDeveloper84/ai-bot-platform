@@ -93,6 +93,7 @@ from datetime import timedelta
 from apps.audit.services import write_audit
 from apps.booking.models import BookingReminder
 from apps.booking.reminder_lookup import appointment_ref
+from apps.booking.reminder_names import reminder_names
 from apps.channels.max.staff_outbound import MANAGER, send_to_staff
 from apps.tenancy.timezones import salon_zone
 
@@ -162,11 +163,12 @@ def _format_escalation_text(reminder: BookingReminder) -> str:
         if link
         else "Пожалуйста, свяжитесь с клиентом и уточните — запись в дне салона в приложении."
     )
+    master_name, service_name = reminder_names(reminder)
     return (
         "⚠️ Клиент не подтвердил запись.\n"
         f"Имя: {client_name}\n"
-        f"Услуга: {reminder.service_name or '—'}\n"
-        f"Мастер: {reminder.master_name or '—'}\n"
+        f"Услуга: {service_name or '—'}\n"
+        f"Мастер: {master_name or '—'}\n"
         f"Визит: {visit_local.strftime('%d.%m в %H:%M')}\n"
         f"ID записи: {traceable_id}\n\n" + tail
     )

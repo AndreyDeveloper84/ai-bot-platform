@@ -53,6 +53,7 @@ from django.utils import timezone
 from apps.audit.services import write_audit
 from apps.booking.models import BookingReminder
 from apps.booking.reminder_lookup import appointment_ref
+from apps.booking.reminder_names import reminder_names
 from apps.booking.reminder_words import reminder_still_true
 from apps.channels.max.outbound import MaxAPIError, send_message
 from apps.bookings.keyboards import day_before_keyboard
@@ -113,10 +114,11 @@ def _format_day_before_text(reminder: BookingReminder) -> str:
     and formatting in its zone told the client to come three hours early.
     """
     visit_local = timezone.localtime(reminder.visit_at, salon_zone(reminder.tenant))
+    master_name, service_name = reminder_names(reminder)
     return (
         "Привет! Напоминаю о записи завтра:\n"
-        f"{reminder.service_name or '—'} к мастеру "
-        f"{reminder.master_name or '—'}\n"
+        f"{service_name or '—'} к мастеру "
+        f"{master_name or '—'}\n"
         f"{visit_local.strftime('%d.%m в %H:%M')}\n"
         f"{_salon_address_line(reminder)}\n\n"
         "Подтверди, пожалуйста:"
@@ -130,10 +132,11 @@ def _format_two_hours_text(reminder: BookingReminder) -> str:
     nudge. Matches the legacy mysite copy.
     """
     visit_local = timezone.localtime(reminder.visit_at, salon_zone(reminder.tenant))
+    master_name, service_name = reminder_names(reminder)
     return (
         "Через 2 часа жду тебя на приём:\n"
-        f"{reminder.service_name or '—'} к мастеру "
-        f"{reminder.master_name or '—'}\n"
+        f"{service_name or '—'} к мастеру "
+        f"{master_name or '—'}\n"
         f"в {visit_local.strftime('%H:%M')}\n"
         f"{_salon_address_line(reminder)}\n\n"
         "Если планы изменились — напиши, постараемся помочь."
