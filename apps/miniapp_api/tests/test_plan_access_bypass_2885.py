@@ -112,7 +112,7 @@ def calls(monkeypatch: pytest.MonkeyPatch, settings) -> list[str]:
     monkeypatch.setattr(ayla_link, "ensure_ayla_link", link)
     store = FakeRedis()
     monkeypatch.setattr(state_mod, "_redis_client", lambda: store)
-    monkeypatch.setattr(step, "_today", lambda: date(2026, 10, 10))
+    monkeypatch.setattr(step, "_today", lambda tenant=None: date(2026, 10, 10))
     # Узел шлёт больше ходов, чем человек успел бы за минуту.
     monkeypatch.setattr(chat_views, "ASK_PER_MINUTE", 1000)
     settings.PLAN_ENGINE_ENABLED = True

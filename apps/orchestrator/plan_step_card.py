@@ -636,10 +636,23 @@ def _regular_booking_reply(option: dict[str, Any]) -> SkillResult:
 # ─── услуга → время ──────────────────────────────────────────────────────
 
 
-def _today() -> date:
-    from django.utils import timezone
+def _today(tenant: Any | None = None) -> date:
+    """«Сегодня» салона, в который идёт запись, — не день сервера (GH #2490)."""
+    from apps.tenancy.timezones import salon_today
 
-    return timezone.localdate()
+    return salon_today(tenant)
+
+
+def _salon_of(option: dict[str, Any]) -> Any | None:
+    """Салон услуги варианта; ``None`` — не назван (см. :func:`_mirror_service`).
+
+    Синтетической услуги в зеркале нет — зеркало о ней не спрашивается, как и
+    в :func:`_prepayment_required`.
+    """
+    if option.get("synthetic") is True:
+        return None
+    service = _mirror_service(option)
+    return None if service is None else service.tenant
 
 
 def _slot_label(iso: str) -> str:
@@ -671,8 +684,12 @@ def _free_days(option: dict[str, Any]) -> tuple[list[str], list[str]]:
     У каталога нет ручки «свободные дни» — день спрашивается по одному, как в
     ``booking_client.get_available_dates``. Дней берётся не больше
     :data:`MAX_DAYS`; ``([], [])`` — свободного времени в горизонте нет.
+
+    Горизонт отсчитывается от дня САЛОНА услуги: у сервера (UTC) после
+    полуночи в салоне ещё вчера, и первым спрашивался бы прошедший день.
+    Салон не назван — запасной пояс правила ``salon_zone``.
     """
-    start = _today()
+    start = _today(_salon_of(option))
     days: list[str] = []
     nearest: list[str] = []
     for offset in range(SLOT_HORIZON_DAYS):

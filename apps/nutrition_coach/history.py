@@ -91,6 +91,9 @@ def week_picture(
         raise ValueError(f"days must be >= 1, got {days}")
     read = read_today if fetch is None else fetch
 
+    # День сервера (UTC) — НЕ день салона, и это намеренно (GH #2490): каталог
+    # режет сутки дневника по поясу профиля питания, а без него — по UTC.
+    # Перевод на пояс салона сдвинул бы неделю относительно его же суток.
     today = date.today()
     pictures: list[DayPicture] = []
     for offset in range(days - 1, -1, -1):

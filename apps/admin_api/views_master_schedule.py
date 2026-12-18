@@ -56,7 +56,6 @@ from datetime import datetime
 from typing import Any
 
 from django.http import HttpRequest, HttpResponse, JsonResponse
-from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
@@ -70,6 +69,7 @@ from apps.integrations.ayla.salon_client import (
     SalonNotConfigured,
     SalonUnavailable,
 )
+from apps.tenancy.timezones import salon_today
 
 logger = logging.getLogger(__name__)
 
@@ -369,7 +369,8 @@ def master_day_schedule(request: HttpRequest, master_id: str) -> HttpResponse:
     if from_date is None and request.GET.get("from"):
         return _error("bad_request", "'from' must be YYYY-MM-DD", 400)
     if from_date is None:
-        from_date = timezone.localdate()
+        # день салона, а не сервера (GH #2490)
+        from_date = salon_today(master.tenant)
 
     to_date = _parse("to")
     if to_date is None and request.GET.get("to"):
