@@ -127,6 +127,7 @@ from apps.skills.booking.provider import (
 )
 from apps.promotions.formatting import format_rub
 from apps.promotions.services import validate_promo
+from apps.tenancy.timezones import salon_iso, salon_zone
 
 logger = logging.getLogger(__name__)
 
@@ -2241,9 +2242,23 @@ def _execute_reschedule_ayla(
         _audit_tool(tenant_id=tenant_id, tool="execute_reschedule", outcome="ayla_api_error")
         return BookingToolResult(error="yclients_api_error")
 
+    # The visit is where the CANON says it is — not where the model's string
+    # parses to. ``new_datetime`` went to the canon as written; written
+    # without an offset («локальное время», as the prompt asks) it is the
+    # canon server's wall clock there (Europe/Moscow — the salon's own only
+    # for a salon in that zone) and UTC to ``_parse_iso_datetime`` here: three
+    # hours apart. Every local copy below then sat three hours late: the
+    # billing row, the reminders, the confirmation, and a mirror row whose
+    # start came from the string and whose end from the canon — a visit
+    # ending before it begins, which the reschedule event then refuses to
+    # move. The Mini App's reschedule keeps the same rule
+    # (``apps.miniapp_api.views``). No start in the answer — the requested
+    # time is all there is.
+    moved_at = _parse_iso_datetime(str(record.raw.get("start_at") or "")) or visit_at_dt
+
     # Move the billing row's visit_at in place — status stays CONFIRMED, marker
     # + attribution chain untouched (the canonical id is unchanged).
-    BookingRequest.all_tenants.filter(pk=booking.pk).update(visit_at=visit_at_dt)
+    BookingRequest.all_tenants.filter(pk=booking.pk).update(visit_at=moved_at)
 
     # Refresh the mirror to the new window (Ayla preserves duration server-side;
     # the native response carries the new end, so the upsert reflects it).
@@ -2251,7 +2266,7 @@ def _execute_reschedule_ayla(
         tenant=tenant,
         bot_user=bot_user,
         record=record,
-        start_at=visit_at_dt,
+        start_at=moved_at,
     )
 
     # Re-point reminders at the new time, same canonical id (best-effort).
@@ -2264,7 +2279,7 @@ def _execute_reschedule_ayla(
         tenant=tenant,
         bot_user=bot_user,
         yc_id=str(record_id),
-        visit_at_dt=visit_at_dt,
+        visit_at_dt=moved_at,
         master_name=master_name or booking.master_name,
         service_name=service_name or booking.service_name,
     )
@@ -2290,7 +2305,9 @@ def _execute_reschedule_ayla(
     confirmation = ConfirmationResult(
         ok=True,
         record_id=str(record_id),
-        visit_at=visit_at_dt.isoformat(),
+        # The salon's clock, whatever offset the canon answered in: the
+        # person reads this string as it is («Время: …»).
+        visit_at=salon_iso(moved_at, salon_zone(tenant)) or moved_at.isoformat(),
         master_name=master_name or booking.master_name,
         service_name=service_name or booking.service_name,
     )
@@ -3025,11 +3042,19 @@ def _show_my_bookings_ayla(
             continue
         if proxy.status not in LIVE_STATUSES:
             continue
-        visit_iso = ""
-        if proxy.start_at is not None:
-            if proxy.start_at < now:
-                continue
-            visit_iso = proxy.start_at.isoformat()
+        if proxy.start_at is not None and proxy.start_at < now:
+            continue
+        # Пояс салона ЗАПИСИ — один на строку: им написан и момент для модели
+        # (``visit_at``), и слова для человека (``salon_tz``). Читается после
+        # отсева прошедших: салон строки, которую не покажут, не нужен.
+        zone = salon_zone(proxy.tenant)
+        # Момент — по часам салона и со смещением, а не как лежит в базе
+        # (UTC). Эту строку читает МОДЕЛЬ: блоки «ПРЕДСТОЯЩИЕ ЗАПИСИ» и
+        # «АКТИВНЫЙ СЦЕНАРИЙ» печатают её как есть, и визит в 15:00 по Москве
+        # модель видела как ``…T12:00:00+00:00`` — пересказывала человеку
+        # «в 12:00» и возвращала те же ``+00:00`` в новом времени переноса.
+        # Правило владельца DRF-2569: время — в поясе салона записи.
+        visit_iso = salon_iso(proxy.start_at, zone) or ""
         bookings.append(
             BookingRow(
                 record_id=str(appt) if appt else "",
@@ -3039,7 +3064,7 @@ def _show_my_bookings_ayla(
                 status="CONFIRMED",
                 # Салон — ЗАПИСИ (с DRF-2436 B чат читает все салоны человека).
                 salon_name=proxy.tenant.name,
-                salon_tz=_salon_tz_key(proxy.tenant),
+                salon_tz=zone.key,
             )
         )
 

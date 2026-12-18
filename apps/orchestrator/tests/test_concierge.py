@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from freezegun import freeze_time
 
 from apps.llm.protocol import CompletionResult, ToolCall
 from apps.orchestrator import concierge, discovery
@@ -99,12 +100,62 @@ class TestBuildConciergeSystemPrompt:
         assert "Сегодня: 2026-08-10 (понедельник)" in prompt
         assert "часовой пояс" in prompt
 
-    def test_today_defaults_to_clock(self, monkeypatch) -> None:
-        monkeypatch.setattr(concierge.timezone, "localdate", lambda: date(2026, 8, 10))
-
+    @freeze_time("2026-08-10T09:00:00Z")
+    def test_today_defaults_to_clock(self) -> None:
         prompt = concierge.build_concierge_system_prompt()
 
         assert "Сегодня: 2026-08-10" in prompt
+
+    @freeze_time("2026-12-17T21:30:00Z")
+    @pytest.mark.parametrize(
+        ("zone", "grounding"),
+        [
+            # Half past midnight in Moscow: the server still says the 17th.
+            pytest.param(
+                "Europe/Moscow",
+                "Сегодня: 2026-12-18 (пятница), часовой пояс Europe/Moscow.",
+                id="moscow",
+            ),
+            pytest.param(
+                "Asia/Yekaterinburg",
+                "Сегодня: 2026-12-18 (пятница), часовой пояс Asia/Yekaterinburg.",
+                id="yekaterinburg",
+            ),
+            pytest.param(
+                "Europe/Kaliningrad",
+                "Сегодня: 2026-12-17 (четверг), часовой пояс Europe/Kaliningrad.",
+                id="kaliningrad",
+            ),
+            # No zone set — the rule of ``apps.tenancy.timezones``: Moscow.
+            pytest.param(
+                "",
+                "Сегодня: 2026-12-18 (пятница), часовой пояс Europe/Moscow.",
+                id="zone-not-set",
+            ),
+        ],
+    )
+    def test_today_is_the_salons_day(self, zone: str, grounding: str) -> None:
+        """The project runs on UTC. «Завтра» is counted from this line, so for
+        the first three hours of a Moscow day the server's date sent a
+        booking a day off."""
+        prompt = concierge.build_concierge_system_prompt(
+            tenant=SimpleNamespace(pk=None, timezone=zone)
+        )
+
+        assert grounding in prompt
+
+    @freeze_time("2026-12-17T21:30:00Z")
+    def test_without_a_salon_today_is_moscows(self) -> None:
+        prompt = concierge.build_concierge_system_prompt()
+
+        assert "Сегодня: 2026-12-18 (пятница), часовой пояс Europe/Moscow." in prompt
+
+    def test_an_explicit_date_is_named_with_the_salons_zone(self) -> None:
+        prompt = concierge.build_concierge_system_prompt(
+            today=date(2026, 8, 10), tenant=SimpleNamespace(pk=None, timezone="Asia/Yekaterinburg")
+        )
+
+        assert "Сегодня: 2026-08-10 (понедельник), часовой пояс Asia/Yekaterinburg." in prompt
 
 
 @pytest.mark.django_db(transaction=True)
@@ -264,15 +315,52 @@ class TestGenerateConciergeReply:
         provider = AsyncMock()
         provider.complete.side_effect = _complete
         monkeypatch.setattr(concierge, "get_router", lambda: _router_returning(provider))
-        monkeypatch.setattr(concierge.timezone, "localdate", lambda: date(2026, 8, 10))
         bot_user, conversation = self._bot_user_and_conversation()
+        # Not Moscow, so that the zone can only have come from this person's
+        # tenant: the fallback for «no tenant» is Moscow too.
+        type(bot_user.tenant).objects.filter(pk=bot_user.tenant.pk).update(
+            timezone="Asia/Yekaterinburg"
+        )
+        bot_user.tenant.refresh_from_db()
 
-        generate_concierge_reply("привет", bot_user=bot_user, conversation=conversation)
+        # 21:30 UTC on the 17th: half past two on the 18th in Yekaterinburg.
+        with freeze_time("2026-12-17T21:30:00Z", ignore=["asyncio", "_pytest.timing"]):
+            generate_concierge_reply("привет", bot_user=bot_user, conversation=conversation)
 
         system = captured["messages"][0]["content"]
         # DRF-988: without the current date the model lives at its training
         # cutoff and rejects real near-future booking dates as far future.
-        assert "Сегодня: 2026-08-10" in system
+        # And the date is the tenant's, not the server's.
+        assert "Сегодня: 2026-12-18 (пятница), часовой пояс Asia/Yekaterinburg." in system
+
+    def test_the_date_line_does_not_need_the_tenant_loaded_beforehand(
+        self, monkeypatch, settings
+    ) -> None:
+        """The prompt is rendered on the event loop, and there Django refuses
+        to fetch a foreign key that is not loaded yet. A returning person's
+        row comes without its tenant; with the memory switch off nothing else
+        reads it first — the turn would end in the outage line, the model
+        never asked."""
+        captured: dict = {}
+
+        async def _complete(messages, model: str = "", tools=None):  # noqa: ANN001
+            captured["messages"] = messages
+            return CompletionResult(text="ok")
+
+        provider = AsyncMock()
+        provider.complete.side_effect = _complete
+        monkeypatch.setattr(concierge, "get_router", lambda: _router_returning(provider))
+        settings.CONCIERGE_MEMORY_ENABLED = False
+        self._bot_user_and_conversation()
+        # The second resolve FINDS the row — as for anyone who has written before.
+        bot_user, conversation = self._bot_user_and_conversation()
+        # empty-assert-ok: the precondition — a found row comes without its tenant; the prompt is read below
+        assert not type(bot_user).tenant.is_cached(bot_user)
+
+        generate_concierge_reply("привет", bot_user=bot_user, conversation=conversation)
+
+        assert "messages" in captured
+        assert "часовой пояс Europe/Moscow." in captured["messages"][0]["content"]
 
     def test_show_masters_renders_cards_in_sync_scope(self, monkeypatch) -> None:
         tc = ToolCall(id="c1", name="show_masters", arguments={"city": "Пенза"})
