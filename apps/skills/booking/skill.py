@@ -191,6 +191,7 @@ from apps.skills.booking.tools import (
     show_slots,
 )
 from apps.skills.registry import register
+from apps.tenancy.timezones import salon_zone
 
 logger = logging.getLogger(__name__)
 
@@ -885,7 +886,7 @@ class BookingSkill:
                     tool_calls_made=[],
                     confidence=_CONFIDENCE_OK,
                 )
-            flow_context = _flow_context_payload(flow_state, query_text=query_text)
+            flow_context = _flow_context_payload(flow_state, tenant=tenant, query_text=query_text)
             if flow_context is not None:
                 logger.info(
                     "booking.flow.continuation tenant_id=%s conversation_id=%s "
@@ -3418,6 +3419,7 @@ def _maybe_write_flow_state(
 def _flow_context_payload(
     flow_state: dict[str, Any] | None,
     *,
+    tenant: Any,
     query_text: str = "",
 ) -> dict[str, Any] | None:
     """Phase-1 prompt grounding for a continuation turn (D-10).
@@ -3431,15 +3433,29 @@ def _flow_context_payload(
     round 2): the stored context belongs to a different request. The
     flow state itself survives — the next selection-shaped turn still
     picks it up.
+
+    ``now_local`` is the SALON's clock — the prompt says so in as many
+    words («локальное время салона»). It used to be the server's: the
+    project runs on UTC and no zone is ever activated, so the model was
+    told a time three hours behind Moscow, and for the first three hours of
+    every day a date one day behind — «перенеси на завтра» said at 00:30
+    resolved to today. Same rule as
+    :func:`apps.orchestrator.time_preference.local_today`.
+
+    Written with its offset, like the visits listed above it in the same
+    block (``_show_my_bookings_ayla``): the list spans every salon of the
+    person, each visit on its own salon's clock, and the offsets are what
+    lets the model put «сейчас» and a visit on one axis.
     """
     if flow_state is None:
         return None
     if not (is_confirm_text(query_text) or looks_like_flow_selection(query_text)):
         return None
+    now_local = timezone.now().astimezone(salon_zone(tenant))
     return {
         "flow": flow_state.get("flow"),
         "bookings": flow_state.get("bookings") or [],
-        "now_local": timezone.localtime().strftime("%Y-%m-%d %H:%M"),
+        "now_local": now_local.isoformat(timespec="minutes"),
     }
 
 

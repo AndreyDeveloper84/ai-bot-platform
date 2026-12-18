@@ -146,6 +146,7 @@ from apps.persona.voice import (
     SURFACE_MARKETPLACE,
     assistant_identity,
 )
+from apps.tenancy.timezones import salon_zone
 
 logger = logging.getLogger(__name__)
 
@@ -1414,6 +1415,7 @@ def build_concierge_system_prompt(
     nutrition_block: str = "",
     extra_system: str = "",
     today: date | None = None,
+    tenant: Any = None,
 ) -> str:
     """Compose the concierge system prompt.
 
@@ -1428,12 +1430,23 @@ def build_concierge_system_prompt(
 
     ``today`` grounds the model in the current date (DRF-988): without it
     the model lives at its training cutoff and rejects real near-future
-    booking dates (e.g. август 2026) as «далёкое будущее». Defaults to the
-    Django clock (``timezone.localdate()``, same as the legacy concierge);
-    tests pass an explicit date for determinism.
+    booking dates (e.g. август 2026) as «далёкое будущее». Defaults to
+    today on the clock of ``tenant`` — its zone by the one rule of
+    :func:`apps.tenancy.timezones.salon_zone` (no tenant, no zone: Moscow) —
+    and that zone is the one the prompt names. For the global bot ``tenant``
+    is the ``global_bot`` sentinel every such user is parked under, not a
+    salon: its ``timezone`` field is the marketplace's clock, Moscow by
+    default. Tests pass an explicit date for determinism.
+
+    It used to be the server's date under the words «часовой пояс UTC»: the
+    project runs on UTC, so for the first three hours of every Moscow day
+    the model was given yesterday's date and told to count «завтра» from
+    it. Same day as :func:`apps.orchestrator.time_preference.local_today`,
+    which the rest of the booking path already goes by.
     """
+    zone = salon_zone(tenant)
     if today is None:
-        today = timezone.localdate()
+        today = timezone.now().astimezone(zone).date()
     voice = _discovery_voice_fields()
     # The NAME comes from the surface table (apps.persona.voice), not from
     # the raw frozen dict: `_SURFACE_NAMES` is what makes renaming a surface
@@ -1446,7 +1459,7 @@ def build_concierge_system_prompt(
         f"Ты — {identity.name}, AI-помощник «{voice['business_name']}».",
         # DRF-988 — date grounding (date + weekday + timezone).
         f"Сегодня: {today.isoformat()} ({_WEEKDAYS_RU[today.weekday()]}), "
-        f"часовой пояс {timezone.get_current_timezone()}. Используй эту дату "
+        f"часовой пояс {zone.key}. Используй эту дату "
         "для парсинга относительных («завтра», «послезавтра») и конкретных "
         "дат записи.",
         # DRF-1355 — this sentence used to end «конкретный салон выбирается
@@ -2145,12 +2158,18 @@ def _concierge_turn(
     turn_extra_system = "\n\n".join(
         part for part in (extra_system, refusal_block, answer_block, said_block, plan_block) if part
     )
+    # Read HERE, in sync code: ``_renderer`` below is called on the event loop
+    # (``asyncio.run`` inside the concierge), where a foreign key that is not
+    # loaded yet may not be fetched — Django refuses the query, and the turn
+    # would end in the outage line without the model ever being asked.
+    turn_tenant = getattr(bot_user, "tenant", None)
 
     def _renderer(_ctx: Any) -> str:
         return build_concierge_system_prompt(
             memory_block=memory_block,
             nutrition_block=nutrition_block,
             extra_system=turn_extra_system,
+            tenant=turn_tenant,
         )
 
     max_passes = _max_llm_passes()
