@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from django.utils import timezone
@@ -192,6 +192,74 @@ class TestConfirmOutcomes:
 
         keys = [c["idempotency_key"] for c in stub.calls]
         assert len(set(keys)) == 3
+
+    def test_a_full_circle_back_to_the_same_move_is_a_new_key(
+        self, client, home, monkeypatch
+    ) -> None:
+        """GH #2492 — «10:00 → 12:00 → 10:00 → снова 12:00»: у первого и
+        третьего переноса одни «откуда» и «куда», но версия записи выросла.
+        Канон хранит ключ вместе с телом и на тот же ключ с другой версией
+        отвечает 422 — сутки. Версия в ключе делает третий перенос новым."""
+        stub = _stub(monkeypatch)
+        mine = _proxy(home, _identity(home, ME, AYLA_UID))
+        ten = mine.start_at
+        noon = _when(10)
+        rows = RemoteBookingProxy.all_tenants.filter(pk=mine.pk)
+        rows.update(last_applied_appointment_version=1)
+
+        assert _confirm(client, mine, noon).status_code == 200
+        rows.update(start_at=noon, last_applied_appointment_version=2)
+        assert _confirm(client, mine, ten).status_code == 200
+        rows.update(start_at=ten, last_applied_appointment_version=3)
+        assert _confirm(client, mine, noon).status_code == 200
+
+        keys = [c["idempotency_key"] for c in stub.calls]
+        assert [c["expected_version"] for c in stub.calls] == [1, 2, 3]
+        assert keys[0] != keys[2]
+        assert len(set(keys)) == 3
+
+    def test_a_retry_of_the_same_tap_keeps_the_key_with_a_version_too(
+        self, client, home, monkeypatch
+    ) -> None:
+        """GH #2492 — страж, а не тест правки: версия в ключе не делает повтор
+        новым намерением. Зеркало не сдвинуто, версия та же, ключ тот же."""
+        mine = _proxy(home, _identity(home, ME, AYLA_UID))
+        RemoteBookingProxy.all_tenants.filter(pk=mine.pk).update(last_applied_appointment_version=4)
+        nine = _when(9)
+        failing = _stub(monkeypatch, BookingUnavailableError("down"))
+
+        assert _confirm(client, mine, nine).status_code == 502
+        assert _confirm(client, mine, nine).status_code == 502
+
+        assert failing.calls[0]["idempotency_key"] == failing.calls[1]["idempotency_key"]
+
+    def test_a_row_without_a_version_keeps_the_key_it_had(self, client, home, monkeypatch) -> None:
+        """GH #2492 — версии нет: ключ побайтно прежний, из человека, записи,
+        «откуда» и «куда»."""
+        import hashlib
+
+        from apps.integrations.ayla.user_proxy import external_user_id_for
+
+        me = _identity(home, ME, AYLA_UID)
+        mine = _proxy(home, me)
+        nine = _when(9)
+        stub = _stub(monkeypatch)
+
+        assert _confirm(client, mine, nine).status_code == 200
+
+        seed = "|".join(
+            [
+                external_user_id_for(me),
+                "reschedule",
+                str(mine.appointment_id),
+                mine.start_at.astimezone(UTC).isoformat(),
+                nine.astimezone(UTC).isoformat(),
+            ]
+        )
+        assert (
+            stub.calls[0]["idempotency_key"]
+            == hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+        )
 
     def test_same_instant_in_another_offset_is_the_same_key(
         self, client, home, monkeypatch
