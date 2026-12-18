@@ -957,7 +957,7 @@ def confirm_booking(
     """
     master_id = _coerce_id(arguments.get("master_id"))
     service_id = _coerce_id(arguments.get("service_id"))
-    slot_datetime = str(arguments.get("slot_datetime") or "").strip()
+    slot_datetime = _on_salon_clock(str(arguments.get("slot_datetime") or "").strip(), tenant)
     client_phone = str(arguments.get("client_phone") or "").strip()
 
     tenant_id = str(getattr(tenant, "id", ""))
@@ -1511,6 +1511,21 @@ def execute_confirm(
 
     # visit_at_dt was parsed above (pre-YClients), reuse here.
     visit_at_iso = visit_at_dt.isoformat()
+    if _booking_via_ayla():
+        # The visit is where the CANON says it is — the same rule the chat
+        # reschedule keeps (``_execute_reschedule_ayla``). ``slot_datetime``
+        # went to the canon as it stands in the payload; a string stored
+        # without an offset (a preview made before the salon's offset was
+        # added there, or any future writer of the payload) is the canon
+        # server's wall clock to the canon and UTC to ``_parse_iso_datetime``.
+        # The billing row, the reminders and the confirmation then sat three
+        # hours late, and the mirror row got a start from the string and an
+        # end from the canon — a visit ending before it begins. No start in
+        # the answer — the requested time is all there is.
+        visit_at_dt = _parse_iso_datetime(str(record.raw.get("start_at") or "")) or visit_at_dt
+        # The salon's clock, whatever offset the canon answered in: the
+        # person reads this string as it is («Время: …»).
+        visit_at_iso = salon_iso(visit_at_dt, salon_zone(tenant)) or visit_at_dt.isoformat()
 
     # The `existing` lookup is the idempotency short-circuit for tool
     # replay (LLM retry, double-tap). Rows written before this PR have
@@ -2005,7 +2020,9 @@ def reschedule_booking(
     Returns ``pending``-only :class:`BookingToolResult` on success.
     """
     record_id = _coerce_id(arguments.get("record_id"))
-    new_datetime = str(arguments.get("new_datetime") or "").strip()
+    # Before anything reads it: the «in the future» check, the day and the
+    # hour asked of the schedule all go by the same moment the canon will get.
+    new_datetime = _on_salon_clock(str(arguments.get("new_datetime") or "").strip(), tenant)
     tenant_id = str(getattr(tenant, "id", ""))
 
     if record_id is None:
@@ -4171,6 +4188,39 @@ def _mirror_cancel(*, tenant: Any, record_id: int | str) -> None:
         )
     except Exception:  # noqa: BLE001 — mirror write is best-effort
         logger.exception("booking.proxy.cancel_failed appt=%s", record_id)
+
+
+def _on_salon_clock(value: str, tenant: Any) -> str:
+    """The model's time for a visit, with the salon's offset when it has none.
+
+    The prompt asks the model for «ISO … локальное время» and the tool schema
+    shows an example without an offset. Such a string used to mean two
+    different moments: the canon read it on ITS server's clock
+    (Europe/Moscow), this module (:func:`_parse_iso_datetime`) as UTC. Given
+    the salon's offset once, at the preview, it means one moment everywhere
+    after — in the preview, in the canon call, in the slot re-check and in
+    every local copy.
+
+    Only on the Ayla path: the YClients path keeps its strings byte for byte.
+    Only a string with a time part: a bare date stays a bare date and is
+    refused where it was refused before. A string that already carries an
+    offset, and one that does not parse, are returned as they came.
+
+    No ``refuse_*`` flags on :func:`salon_zone`, though this is a booking: a
+    salon with no zone, or a broken one, gets Moscow — exactly how the canon
+    read the offset-less string until now, so nothing changes for it, and a
+    refusal here would stop a booking that the button path (the canon's own
+    offset-bearing slot string) still makes.
+    """
+    if not _booking_via_ayla() or "T" not in value:
+        return value
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    if parsed.tzinfo is not None:
+        return value
+    return salon_iso(parsed, salon_zone(tenant)) or value
 
 
 def _parse_iso_datetime(value: str) -> datetime | None:
